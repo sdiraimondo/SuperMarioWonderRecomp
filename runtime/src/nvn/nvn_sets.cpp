@@ -246,12 +246,14 @@ bool all_write_backs() {  // NX_WRITE_BACK_ALL=1: every compute storage binding,
     return on;
 }
 
+}  // namespace
+
 // Zero padding after bound data (4 KB for uniform blocks, 64 KB for dynamically indexed ones and storage buffers) exists
 // because Metal does not bound-check. Where the GPU has robustBufferAccess (Vulkan on Intel, NVIDIA, Adreno: every
 // device but MoltenVK) a read past a binding's range returns 0 by itself, so the padding is pure CPU cost (a memset
 // and a copy of up to 64 KB per unique block: ~6 MB per frame in gameplay on the Intel iGPU, 30% of the replay thread).
 // NX_PAD_BUFFERS=1 brings the padding back (bisecting); Apple always pads.
-uint64_t pad_min(uint64_t want) {
+uint64_t buffer_pad_min(uint64_t want) {
     static const bool pad = [] {
 #if defined(__APPLE__)
         return true;
@@ -261,6 +263,8 @@ uint64_t pad_min(uint64_t want) {
     }();
     return pad ? want : 16;
 }
+
+namespace {
 
 // guest: the bytes are guest memory (a copy is shared by later draws of the submit); host scratch data (the support
 // buffer, c[0]: on the stack, at the same address for every draw) is copied every time (docs/nvn/DEBUG.md #30).
@@ -276,7 +280,9 @@ VkDescriptorBufferInfo buffer_of(VkCommandBuffer cb, const void* bytes, uint64_t
         Upload u = written_bind(cb, p, size, n);
         return {u.buffer, u.offset, n};
     }
-    Upload u = upload_alloc(n, 256);
+    // Write-backs keep this copy until the submit retires (persistent_alloc survives a ring flush; the host pointer
+    // is read after the fence). Scratch without a write-back uses the ring.
+    Upload u = write_back ? persistent_alloc(n, 256) : upload_alloc(n, 256);
     std::memset(u.ptr, 0, n);
     if (bytes && size) std::memcpy(u.ptr, bytes, size);
     // Only what a compute shader may have written goes back. Host scratch data came here too and was "written back"
@@ -459,7 +465,7 @@ void build_sets(VkCommandBuffer cb, const std::vector<const ShaderInfo*>& shader
             uint64_t size;
             if (b.set < 2 && b.nvn.source == NvnSource::StorageBuffer && storage(s, b, api_stage(s->stage), p, size) &&
                 p && size && !written_separate())
-                written_bind(cb, p, size, std::max<uint64_t>((size + 15) & ~15ull, 0x10000));
+                written_bind(cb, p, size, std::max<uint64_t>((size + 15) & ~15ull, buffer_pad_min(0x10000)));
         }
     for (const ShaderInfo* s : shaders) {
         int st = api_stage(s->stage);
@@ -497,7 +503,8 @@ void build_sets(VkCommandBuffer cb, const std::vector<const ShaderInfo*>& shader
                         }
                     }
                     bool indexed = b.set == 0 && b.binding < 64 && (dynamic_uniform_bindings(s) >> b.binding & 1);
-                    info = buffer_of(cb, p, p ? std::min<uint64_t>(r.size, 0x10000) : 0, pad_min(indexed ? 0x10000 : 0x1000));
+                    info = buffer_of(cb, p, p ? std::min<uint64_t>(r.size, 0x10000) : 0,
+                                     buffer_pad_min(indexed ? 0x10000 : 0x1000));
                     break;
                 }
                 case NvnSource::StorageBuffer: {
@@ -507,7 +514,7 @@ void build_sets(VkCommandBuffer cb, const std::vector<const ShaderInfo*>& shader
                     if (!written && s->stage != ShaderStage::Compute && written_overlaps(p, size)) written_count_bind();
                     // At least 64 KB: Metal does not bound-check, and a shader writing past a small or missing
                     // buffer overwrote the next data in the upload buffer (garbage everywhere after a compute).
-                    info = buffer_of(cb, p, size, written ? 0x10000 : pad_min(0x10000), written);
+                    info = buffer_of(cb, p, size, buffer_pad_min(0x10000), written);
                     break;
                 }
                 case NvnSource::DriverConstants: {
@@ -699,6 +706,13 @@ void sets_begin_submit() {
     handles_reset();
     g_set_generation++, g_set_used = 0, g_set_arena.clear();
     g_support_used = g_constants_used = 0;
+}
+
+// A ring flush (nvn_frames.cpp) reuses the ring within the submit: sets made before it point at offsets whose
+// bytes the later parts may overwrite, so the set cache starts over (their descriptor sets stay valid for the parts
+// that already ran; later draws allocate new ones).
+void sets_invalidate_uploads() {
+    g_set_generation++, g_set_used = 0, g_set_arena.clear();
 }
 
 void sets_log() {

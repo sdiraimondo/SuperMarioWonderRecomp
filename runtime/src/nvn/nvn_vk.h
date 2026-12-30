@@ -1,12 +1,28 @@
 // The Vulkan side of NVN, shared between nvn_vk.cpp (device, images, submit, present) and nvn_draw.cpp (pipelines,
 // resources, draws). Everything here runs under the GPU lock taken by gpu_submit / gpu_present.
+// Shield-specific: the alias region uses a file-backed sparse mapping
+// (wonder_alias_sparse) at a fixed address. Other Android devices may use
+// anonymous memory or a different address. Guarded by NX_TARGET_SHIELD.
+//
+// If NX_TARGET_SHIELD is not defined, the code falls back to the portable
+// implementation in memory.cpp/memory.rs which picks a free gap or uses
+// NX_ALIAS_SPARSE_PATH if set.
 #pragma once
 
+#include <set>
 #include <string>
 #include <vector>
 
 #include "nvn.h"
 #include "vk_gen.h"
+
+// Shield: fixed alias region base 0xebad7000, file-backed sparse mapped MAP_SHARED.
+// Defined when building for NVIDIA Shield TV (foster_e). Other Android devices
+// use the portable fallback below.
+#ifdef NX_TARGET_SHIELD
+static constexpr uint64_t kShieldAliasBase = (uint64_t)0xebad7000;
+static constexpr uint64_t kShieldAliasSize = 68ull * 1024 * 1024;  // 68 MiB
+#endif
 
 namespace nx::nvn {
 
@@ -33,8 +49,74 @@ struct GpuImage {
     bool alpha_from_r = false;
     uint32_t nvn_format = 0;  // the texture's NVN format
     bool uw = false;          // NX_ULTRAWIDE: a widened render target (nvn_ultrawide.cpp)
+    uint64_t alloc_size = 0;  // bytes of VkDeviceMemory (nvn_image.cpp / free_retired_images live counter)
+    uint64_t last_used_ns = 0;  // monotonic time of the last image_of (cold eviction, nvn_image.cpp)
+    uint64_t guest = 0;         // the guest NVNtexture address owning this image (0: graveyard/reusable only)
+    uint64_t created_ns = 0;    // monotonic ns when its VkImage was created
+    uint32_t target = 0;        // the texture's NVN target
+    bool bc_decoded = false;    // stores CPU-decoded BC texels instead of a native format
 };
+// Live texture-image memory, for the periodic memory line (nvn_image.cpp).
+void note_image_allocated(uint64_t bytes);
+void note_image_freed(uint64_t bytes);
+uint64_t image_live_bytes();
+uint64_t image_live_count();
+// Cold uploaded images (never rendered or given texels) are freed after NX_EVICT_SECONDS without use; their
+// GpuImage stays with the texture and is recreated and re-uploaded on the next use. Cold rendered images are freed
+// after NX_EVICT_RENDERED_SECONDS (5 s on Android, 0 elsewhere) and rebuilt on the next use (nvn_image.cpp).
+void evict_cold_images();
+void defer_image_release(std::shared_ptr<GpuImage> img);  // nvn_frames.cpp graveyard
+struct ImageMemoryStats {
+    uint64_t rendered_bytes = 0, rendered_count = 0;
+    uint64_t sampled_bytes = 0, sampled_count = 0;
+    uint64_t other_bytes = 0, other_count = 0;
+    uint64_t evicted_count = 0, evicted_bytes = 0;  // cumulative
+    uint64_t chunks_allocated = 0, chunk_bytes = 0;  // lazy function tables (loader.cpp)
+    // Ownership of images still holding Vulkan memory:
+    uint64_t live_bytes = 0, live_count = 0;   // every live image (g_image_live_bytes/count)
+    uint64_t tex_bytes = 0, tex_count = 0;     // referenced by at least one live Texture
+    uint64_t reusable_bytes = 0, reusable_count = 0;  // in g_reusable (nvn_frames.cpp)
+    uint64_t grave_bytes = 0, grave_count = 0;        // in g_grave (nvn_frames.cpp)
+    uint64_t orphan_bytes = 0, orphan_count = 0;      // live but held by nothing above
+    // BC-decoded images among the live ones:
+    uint64_t bc_bytes = 0, bc_count = 0;
+    // Cumulative over the run:
+    uint64_t built_count = 0, built_bytes = 0;        // images successfully built
+    uint64_t freed_count = 0, freed_bytes = 0;        // images freed
+    uint64_t build_failures = 0;                      // build_image failures
+    uint64_t evicted_rendered_count = 0, evicted_rendered_bytes = 0;  // cold rendered images evicted
+    // NVN texture object lifecycle (nvn_objects.cpp):
+    uint64_t texture_inits = 0, texture_finalizes = 0;
+    uint64_t texture_objects = 0, snapshot_objects = 0;
+};
+ImageMemoryStats image_memory_stats();
 
+// Every GpuImage ever made, for the orphan scan (nvn_image.cpp).
+extern std::vector<std::weak_ptr<GpuImage>> g_all_images;
+// Cumulative image counters (nvn_image.cpp / nvn_frames.cpp).
+extern uint64_t g_images_built, g_images_built_bytes;
+extern uint64_t g_images_build_failures;
+extern uint64_t g_images_freed, g_images_freed_bytes;
+// Cumulative cold-evicted rendered images (freed because no live texture references them anymore;
+// they are rebuilt and re-rendered on next use). Tracked separately from uploaded-only evictions.
+extern uint64_t g_images_evicted_rendered_count, g_images_evicted_rendered_bytes;
+
+// Cold uploaded images (never rendered or given texels) are freed after NX_EVICT_SECONDS without use; their
+// GpuImage stays with the texture and is recreated and re-uploaded on the next use. Cold rendered images are freed
+// after NX_EVICT_RENDERED_SECONDS (5 s on Android, 0 elsewhere) and rebuilt on the next use (nvn_image.cpp).
+void evict_cold_images();
+void defer_image_release(std::shared_ptr<GpuImage> img);  // nvn_frames.cpp graveyard
+// Texture object lifecycle (nvn_objects.cpp).
+void note_texture_init();
+void note_texture_finalize();
+// Image ownership breakdown (nvn_frames.cpp, under g_grave_lock): live/tex/reusable/grave/orphan + bc.
+void image_hold_stats(ImageMemoryStats& s);
+// NX_LOG_IMAGES=1: dump the largest live images with guest/created_ns/target/bc_decoded (nvn_image.cpp).
+void image_log_details();
+// Command memory estimate (nvn_cmd.cpp, under g_handles_lock).
+void command_memory_log();
+// Shader cache memory estimate (nvn_shaders.cpp, under cache lock).
+void shader_cache_log();
 VkDevice vk_device();
 bool vk_depth_clip_control();
 // The core features the device was created with (all the GPU has): depthClamp, depthBiasClamp, depthBounds, ...
@@ -81,8 +163,17 @@ constexpr VkBufferUsageFlags kUploadUsage =
     VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
     VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT;
 Upload upload_alloc(uint64_t size, uint64_t align);
-// nvn_frames.cpp: a buffer of its own for one big texture upload, freed when the submit being recorded retires.
+// nvn_frames.cpp: a buffer of its own for one big texture upload, freed when the submit being recorded retires (or
+// when its part completes, after a ring flush). persistent_alloc comes from a reusable host-visible arena and lives
+// until the submit retires (compute-written storage: it has to survive a ring flush), or until the end of the
+// synchronous submit via persistent_release_sync.
 Upload staging_alloc(uint64_t size);
+Upload persistent_alloc(uint64_t size, uint64_t align);
+void persistent_release_sync();
+// Whether `u` is a slice of the persistent upload ring (async: the frame ring) rather than a staging buffer of its
+// own; submit-level caches (dedup) may only keep ring slices alive for the whole submit.
+bool upload_in_ring(const Upload& u);
+VkBuffer frame_ring_buffer();
 // nvn_pipeline_cache.cpp: the on-disk pipeline cache, and the cost of what the replay creates (logged per window).
 VkPipelineCache pipeline_cache();
 void pipeline_cache_save();
@@ -91,9 +182,12 @@ void note_astc_decoded(uint64_t ns);
 void creation_log(uint64_t frames);
 Upload upload(const void* data, uint64_t size, uint64_t align);
 
-// Descriptor sets for this submit (freed when it completes).
+// Descriptor sets for this submit (freed when it completes). make_descriptor_pool is sized for one submit's sets;
+// alloc_descriptor_set chains another pool when the last one is exhausted (nvn_vk.cpp).
 VkDescriptorSet descriptor_set(VkDescriptorSetLayout layout);
 VkDescriptorPool make_descriptor_pool();
+VkDescriptorSet alloc_descriptor_set(std::vector<VkDescriptorPool>& pools, VkDescriptorSetLayout layout);
+void reset_descriptor_pools(const std::vector<VkDescriptorPool>& pools);
 
 // A lost device or a submit running past 2 s: the process ends at once (docs/nvn/DEBUG.md #22).
 [[noreturn]] void gpu_hung(const char* why);
@@ -201,7 +295,11 @@ void clears_flush(VkCommandBuffer cb);  // outside a pass: the pending clears in
 void clears_begin_submit();
 void clears_log();
 bool pass_open();  // a render pass is being recorded
+// The device was created with VK_KHR_dynamic_rendering (nvn_vk.cpp); without it the passes are replayed with render
+// pass and framebuffer objects (Vulkan 1.1 devices such as the Shield's have no dynamic rendering).
+bool dynamic_rendering();
 // Render pass and framebuffer objects instead of dynamic rendering (nvn_renderpass.cpp, NX_RENDER_PASS_OBJECTS).
+// On by default where the device has no dynamic rendering.
 bool render_pass_objects();
 VkFormat unused_slot_format();  // a pipeline's format for a colour slot with no image
 VkRenderPass compatible_render_pass(uint32_t count, const VkFormat* colors, VkFormat depth);
@@ -260,6 +358,7 @@ void gpu_profile_log(uint64_t frames);
 
 namespace replay {
 void dedup_reset();  // nvn_dedup.cpp
+void sets_invalidate_uploads();  // nvn_sets.cpp: the ring was flushed, cached descriptor sets may point into it
 bool written_separate();         // nvn_written.cpp (nvn_draw_state.h)
 uint64_t written_bind_count();   // nvn_written.cpp: written_bind calls so far (a dispatch bound storage it writes)
 void trace_nan_write_back(const uint8_t* from, const uint8_t* to, uint64_t size);  // nvn_draw_trace.cpp

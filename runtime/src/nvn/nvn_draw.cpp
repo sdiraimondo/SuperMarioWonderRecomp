@@ -552,6 +552,7 @@ void draw_end_submit() {  // after the submit's fence: compute results to guest 
         trace_nan_write_back(w.from, w.to, w.size);
         apply_write_back(w);
     }
+    persistent_release_sync();  // synchronous path: the submit's persistent copies are no longer read
 }
 
 std::vector<WriteBack> draw_take_write_backs() {  // an asynchronous submit copies them when it is retired

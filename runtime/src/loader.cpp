@@ -1,7 +1,9 @@
 // Module loader and dynamic linker (what rtld does on Horizon), indirect-call dispatch and HLE thunks.
 #include <algorithm>
+#include <atomic>
 #include <cstdarg>
 #include <cstdio>
+#include <cstdlib>
 #include <fstream>
 #include <mutex>
 #include <string>
@@ -153,19 +155,102 @@ std::string describe(uint64_t addr) {
 void backtrace(CPU& c);
 
 // Indirect calls (every blr of the game) look the target up here: the modules' text ranges in a small flat array.
+// The dense table (one Fn per 4 bytes of text) was ~80 MB of zeroed heap on Wonder; each 256-byte text chunk now
+// gets a small sorted entry list on first indirect call instead (most chunks have 1-4 functions), or its dense
+// 64-slot table only when it has more than 8 functions. Bit 0 of the chunk pointer marks the dense form.
+struct FuncChunk {
+    uint8_t n = 0;
+    uint8_t slot[8] = {};
+    Fn fn[8] = {};
+};
+struct FuncTable {
+    static constexpr uint32_t kChunkShift = 8;
+    static constexpr uint32_t kChunkBytes = 1u << kChunkShift;
+    static constexpr uint32_t kSlots = kChunkBytes / 4;
+    const FuncEntry* funcs = nullptr;
+    size_t func_count = 0;
+    uint64_t text_size = 0;
+    uint32_t chunk_count = 0;
+    std::atomic<void*>* chunks = nullptr;  // FuncChunk*, or Fn* | 1 (dense 64-slot table)
+    ~FuncTable() {
+        if (!chunks) return;
+        for (uint32_t i = 0; i < chunk_count; i++) {
+            void* p = chunks[i].load(std::memory_order_relaxed);
+            if (!p) continue;
+            if (reinterpret_cast<uintptr_t>(p) & 1)
+                delete[] reinterpret_cast<Fn*>(reinterpret_cast<uintptr_t>(p) & ~uintptr_t(1));
+            else
+                delete static_cast<FuncChunk*>(p);
+        }
+        delete[] chunks;
+    }
+};
 struct FastModule {
     uint64_t base, text_size;
-    const Fn* table;
+    FuncTable* table;
 };
 FastModule g_fast[4];
 size_t g_fast_count = 0;
 
+// The chunk's function entries, from the module's offset-sorted funcs table. Called once per chunk.
+void* build_chunk(const FuncTable& ft, uint32_t ci) {
+    uint64_t lo = uint64_t(ci) << FuncTable::kChunkShift, hi = lo + FuncTable::kChunkBytes;
+    size_t l = 0, r = ft.func_count;
+    while (l < r) {  // lower_bound by offset
+        size_t m = l + (r - l) / 2;
+        if (ft.funcs[m].offset < lo) l = m + 1;
+        else r = m;
+    }
+    size_t n = 0;
+    for (size_t k = l; k < ft.func_count && ft.funcs[k].offset < hi; k++) n++;
+    if (n > 8) {
+        Fn* dense = new Fn[FuncTable::kSlots]();
+        for (size_t k = l; k < ft.func_count && ft.funcs[k].offset < hi; k++) {
+            uint64_t o = ft.funcs[k].offset - lo;
+            if ((o & 3) == 0 && o / 4 < FuncTable::kSlots) dense[o / 4] = ft.funcs[k].fn;
+        }
+        return reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(dense) | 1);
+    }
+    auto* ch = new FuncChunk();
+    for (size_t k = l; k < ft.func_count && ft.funcs[k].offset < hi; k++) {
+        uint64_t o = ft.funcs[k].offset - lo;
+        if ((o & 3) == 0 && o / 4 < FuncTable::kSlots) ch->slot[ch->n] = uint8_t(o / 4), ch->fn[ch->n] = ft.funcs[k].fn, ch->n++;
+    }
+    return ch;
+}
+
+void* chunk_of(const FuncTable& ft, uint32_t ci) {
+    void* fresh = build_chunk(ft, ci);
+    void* expected = nullptr;
+    if (ft.chunks[ci].compare_exchange_strong(expected, fresh, std::memory_order_release, std::memory_order_acquire))
+        return fresh;
+    if (reinterpret_cast<uintptr_t>(fresh) & 1)  // another thread won the race
+        delete[] reinterpret_cast<Fn*>(reinterpret_cast<uintptr_t>(fresh) & ~uintptr_t(1));
+    else
+        delete static_cast<FuncChunk*>(fresh);
+    return expected;
+}
+
 void call(CPU& c, uint64_t t) {
     for (size_t k = 0; k < g_fast_count; k++) {
-        const FastModule& m = g_fast[k];
+        FastModule& m = g_fast[k];
         uint64_t off = t - m.base;
         if (off < m.text_size) [[likely]] {
-            Fn fn = m.table[off >> 2];
+            const FuncTable& ft = *m.table;
+            void* p = ft.chunks[off >> FuncTable::kChunkShift].load(std::memory_order_acquire);
+            if (!p) [[unlikely]] p = chunk_of(ft, uint32_t(off >> FuncTable::kChunkShift));
+            uint32_t sub = uint32_t((off & (FuncTable::kChunkBytes - 1)) >> 2);
+            Fn fn = nullptr;
+            if (reinterpret_cast<uintptr_t>(p) & 1) {
+                fn = reinterpret_cast<Fn*>(reinterpret_cast<uintptr_t>(p) & ~uintptr_t(1))[sub];
+            } else {
+                const FuncChunk* ch = static_cast<const FuncChunk*>(p);
+                for (uint32_t i = 0; i < ch->n; i++)
+                    if (ch->slot[i] == sub) {
+                        fn = ch->fn[i];
+                        break;
+                    }
+            }
             if (!fn) [[unlikely]] {
                 for (int k = 0; k < 31; k += 4)
                     log("  x%-2d %016llx %016llx %016llx %016llx", k, (unsigned long long)c.x[k],
@@ -226,10 +311,14 @@ void load_modules(const ModuleInfo* const* mods, size_t count, const std::string
         vm_set(mi->base + mi->ro, mi->ro_size, kMemCode, 1);
         vm_set(mi->base + mi->data, size - mi->data, kMemCodeData, 3);
 
-        LoadedModule lm{mi, mi->base, size, new Fn[mi->text_size / 4]()};
-        for (size_t k = 0; k < mi->func_count; k++) lm.table[mi->funcs[k].offset / 4] = mi->funcs[k].fn;
+        auto* ft = new FuncTable();
+        ft->funcs = mi->funcs, ft->func_count = mi->func_count, ft->text_size = mi->text_size;
+        ft->chunk_count = uint32_t((mi->text_size + FuncTable::kChunkBytes - 1) / FuncTable::kChunkBytes);
+        ft->chunks = ft->chunk_count ? new std::atomic<void*>[ft->chunk_count] : nullptr;
+        for (uint32_t c = 0; c < ft->chunk_count; c++) ft->chunks[c].store(nullptr, std::memory_order_relaxed);
+        LoadedModule lm{mi, mi->base, size, ft};
         g_modules.push_back(lm);
-        if (g_fast_count < 4) g_fast[g_fast_count++] = {lm.base, mi->text_size, lm.table};
+        if (g_fast_count < 4) g_fast[g_fast_count++] = {lm.base, mi->text_size, ft};
 
         for (size_t k = 0; k < mi->symbol_count; k++) {
             const Symbol& s = mi->symbols[k];

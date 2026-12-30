@@ -1,0 +1,17 @@
+[package]
+name = "wonder-runtime"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "wonder_runtime"
+path = "src/lib.rs"
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+libc = "0.2"
+
+[profile.release]
+opt-level = 3
+lto = true
+panic = "abort"

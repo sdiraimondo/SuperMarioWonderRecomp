@@ -116,10 +116,15 @@ bool patch_clip_z(const std::vector<uint32_t>& in, std::vector<uint32_t>& out) {
 // linearization read half the distance (issue #50, DEBUG-2.md #67). NX_CLIP_Z_PATCH=1: the extension is not used and
 // the vertex shaders map z themselves (nvn_spirv_clip.cpp). (Doing it with the viewport depth range instead clipped
 // every 2D pass with z below 0: black frames.)
+// Env override first: NX_CLIP_Z_PATCH=1 patches, =0 keeps the extension path. Otherwise patch whenever the device
+// lacks VK_EXT_depth_clip_control (Tegra X1 / Vulkan 1.1: depth clip control absent). Where the extension exists
+// (MoltenVK, recent desktop drivers) the pipeline's negativeOneToOne viewport state handles it (nvn_pipeline.cpp)
+// and patching here would double-remap.
 bool depth_remap() {
     static const bool on = [] {
         const char* e = std::getenv("NX_CLIP_Z_PATCH");
-        return e && e[0] == '1';
+        if (e) return e[0] == '1';
+        return !vk_depth_clip_control();
     }();
     return on;
 }

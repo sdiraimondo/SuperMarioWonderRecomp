@@ -94,18 +94,20 @@ void decode_astc(uint32_t format, std::vector<uint8_t>& linear, std::vector<Line
             (unsigned long long)textures, double(bytes) / 1e6, double(ns) / 1e6, (unsigned long long)invalid);
 }
 
-// Whether a 1 MB+ upload gets a staging buffer of its own (PHASE4.md U1). In steady state (a course frame stages ~30
-// such textures, ~40 MB per second) the ring takes them: a fresh buffer each was an allocation (a kgsl ioctl that
-// zero-fills), a page fault per 4 KB of the copy and a free at retire, on the replay thread. A scene load, which
-// stages hundreds of MB in one submit, still gets its own buffers: past a quarter of the ring in this submit, or one
-// upload over an eighth of it. NX_STAGING_MIN=0: a staging buffer for every 1 MB+ upload, as before.
+// Whether a 1 MB+ upload gets a staging buffer of its own before it reaches the upload ring. Off in the asynchronous
+// path now: frame_upload_alloc gives a staging buffer only to the upload that would overwrite live ring data (and
+// frame_chunk then flushes the ring), so a steady frame stays on the ring and a scene load bounds both ring and
+// staging. The synchronous path (no frame ring) keeps the old rule. NX_STAGING_MIN=0 / NX_STAGING_OLD=1: the old
+// threshold (past a quarter of the ring in this submit, or one upload over an eighth of it).
 bool staging_wanted(uint64_t size) {
-    static const bool always = [] {
-        const char* e = std::getenv("NX_STAGING_MIN");
-        return e && e[0] == '0';
-    }();
     uint64_t ring = frame_ring_size();
-    return always || !ring || frame_upload_used() + size > ring / 4 || size > ring / 8;
+    if (!ring) return true;  // synchronous path: the ring can wrap within one submit
+    static const bool old = [] {
+        const char* a = std::getenv("NX_STAGING_MIN");
+        const char* b = std::getenv("NX_STAGING_OLD");
+        return (a && a[0] == '0') || (b && b[0] == '1');
+    }();
+    return old && (frame_upload_used() + size > ring / 4 || size > ring / 8);
 }
 
 }  // namespace

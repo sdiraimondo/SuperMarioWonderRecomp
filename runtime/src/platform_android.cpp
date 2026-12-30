@@ -40,6 +40,7 @@
 
 #include <nx/game.h>
 #include <nx/runtime.h>
+#include <nx/vamm_ffi.h>
 
 #include "kernel.h"
 #include "platform.h"
@@ -389,6 +390,7 @@ namespace {
 struct sigaction g_previous[32];  // the handlers before ours (debuggerd's)
 
 void crash(int sig, siginfo_t* info, void* uc) {
+    if ((sig == SIGSEGV || sig == SIGBUS) && nx_vamm_fault(info->si_addr)) return;  // protected VAMM block (P2)
     if ((sig == SIGSEGV || sig == SIGBUS) && nx::plat::write_watch_fault(info->si_addr)) return;  // write_watch.cpp
     nx::log("CRASH: signal %d, fault address %p", sig, info->si_addr);
     if (nx::self_thread()) {
@@ -587,6 +589,14 @@ extern "C" void android_main(android_app* app) {
             unsetenv("NX_HANDHELD");
         else
             setenv("NX_HANDHELD", "1", 0);
+    }
+    // Set the path to the sparse file that backs the VAMM alias region (build 32 OOM fix).
+    // This allows the kernel to evict cold pages to internal storage flash via MADV_DONTNEED + punch-hole,
+    // instead of saturating zram/RAM. The path is derived from internalDataPath so the file lives
+    // in the app's private data directory.
+    if (app->activity->internalDataPath) {
+        std::string sparse_path = std::string(app->activity->internalDataPath) + "/wonder_alias_sparse";
+        setenv("NX_ALIAS_SPARSE_PATH", sparse_path.c_str(), 1);
     }
     // The heap (scudo) zero-fills every allocation and gives freed pages back at once by default: in the replay, a
     // memset under each allocation and madvise churn (docs/nvn/android-perf/PLAN.md, phase 2). NX_MALLOC_TUNE=0: as

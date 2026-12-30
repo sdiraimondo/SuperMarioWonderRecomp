@@ -526,7 +526,7 @@ uint32_t unwritten_inputs(const ShaderInfo* vs, const ShaderInfo* fs) {
 }
 
 std::vector<uint32_t> patched_spirv(const ShaderInfo* s, const uint8_t* kinds, uint32_t unwritten, bool* int_inputs) {
-    std::vector<uint32_t> code = s->spirv, next;  // each pass reads `code` and leaves its result in `next`
+    std::vector<uint32_t> code = shader_words(s), next;  // each pass reads `code` and leaves its result in `next`
     bool is_int = kinds && patch_int_inputs(code, kinds, next);
     if (is_int) code.swap(next);
     if (int_inputs) *int_inputs = is_int;
@@ -573,7 +573,8 @@ uint64_t dynamic_uniform_bindings(const ShaderInfo* s) {
     if (it != cache.end()) return it->second;
     std::vector<uint32_t> unused;
     uint64_t mask = 0;
-    clamp_uniform_indices(s->spirv, unused, &mask);
+    const std::vector<uint32_t> words = shader_words(s);
+    clamp_uniform_indices(words, unused, &mask);
     return cache[s] = mask;
 }
 
@@ -586,7 +587,7 @@ uint64_t written_storage_bindings(const ShaderInfo* s) {
     static std::map<const ShaderInfo*, uint64_t> cache;
     std::lock_guard lk(lock);
     if (auto it = cache.find(s); it != cache.end()) return it->second;
-    const std::vector<uint32_t>& in = s->spirv;
+    const std::vector<uint32_t> in = shader_words(s);
     std::map<uint32_t, uint32_t> binding, base;  // variable -> binding; pointer -> the variable it points into
     for (size_t i = 5; i < in.size();) {
         uint32_t len = in[i] >> 16, op = in[i] & 0xffff;

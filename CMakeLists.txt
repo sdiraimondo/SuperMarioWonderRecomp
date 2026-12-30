@@ -73,9 +73,10 @@ foreach(mod main sdk)
     target_include_directories(game_${mod} PRIVATE runtime/include "${NX_GEN_DIR}/${mod}")
     if(ANDROID)
         # Hidden visibility: calls between recompiled functions are direct, not through the PLT.
-        # armv8.2-a+crypto: cpu.h's AES/SHA paths need __ARM_FEATURE_AES/SHA2 (the NDK default armv8-a has neither).
+        # armv8-a+crypto: cpu.h's AES/SHA paths need __ARM_FEATURE_AES/SHA2 (the NDK default armv8-a has neither).
+        # NOT armv8.2-a: that implies +lse, and the Shield's Cortex-A57 (ARMv8.0) has no LSE atomics (SIGILL).
         target_compile_options(game_${mod} PRIVATE -O2 -fPIC -fvisibility=hidden -fno-semantic-interposition
-                               -march=armv8.2-a+crypto)
+                               -march=armv8-a+crypto)
     elseif(APPLE)
         target_compile_options(game_${mod} PRIVATE -O2 -fvisibility=hidden)
     elseif(UNIX)
@@ -89,7 +90,6 @@ set(NX_RUNTIME_SOURCES
     runtime/src/main.cpp
     runtime/src/sampler.cpp
     runtime/src/loader.cpp
-    runtime/src/memory.cpp
     runtime/src/kernel.cpp
     runtime/src/kernel_watch.cpp
     runtime/src/ipc.cpp
@@ -168,6 +168,21 @@ set(NX_RUNTIME_SOURCES
 file(GLOB NX_GAME_SOURCES CONFIGURE_DEPENDS "${NX_GAME_DIR}/*.cpp")
 list(APPEND NX_RUNTIME_SOURCES ${NX_GAME_SOURCES})
 
+# Android: memory and VAMM policy come from the Rust crate (memory_bridge.cpp + libwonder_runtime.a).
+# Other hosts: the portable C++ backends (memory.cpp + vamm_fallback.cpp) are used instead.
+if(ANDROID)
+    list(APPEND NX_RUNTIME_SOURCES runtime/src/memory_bridge.cpp)
+else()
+    list(APPEND NX_RUNTIME_SOURCES runtime/src/memory.cpp runtime/src/vamm_fallback.cpp)
+endif()
+
+# Rust runtime library (compiled separately: cargo build --target aarch64-linux-android --release).
+if(ANDROID)
+    set(NX_RUST_LIB "${CMAKE_SOURCE_DIR}/runtime/target/aarch64-linux-android/release/libwonder_runtime.a")
+    add_library(wonder_runtime_rust STATIC IMPORTED)
+    set_target_properties(wonder_runtime_rust PROPERTIES IMPORTED_LOCATION "${NX_RUST_LIB}")
+endif()
+
 # Vulkan headers (the same registry version tools/gen_vk.py generated from). The loader comes with the GPU driver.
 if(DEFINED ENV{VULKAN_SDK})
     set(NX_VULKAN_SDK "$ENV{VULKAN_SDK}" CACHE PATH "Vulkan SDK")
@@ -185,8 +200,8 @@ if(ANDROID)
     # Our ANativeActivity_onCreate (platform_android.cpp) runs first, on the UI thread, then calls the glue's.
     set_source_files_properties("${GLUE}/android_native_app_glue.c" PROPERTIES
         COMPILE_DEFINITIONS "ANativeActivity_onCreate=glue_ANativeActivity_onCreate")
-    target_link_libraries(${NX_GAME} PRIVATE game_main game_sdk android log aaudio)
-    target_compile_options(${NX_GAME} PRIVATE -fvisibility=hidden -fno-semantic-interposition -march=armv8.2-a+crypto)
+    target_link_libraries(${NX_GAME} PRIVATE game_main game_sdk android log aaudio wonder_runtime_rust)
+    target_compile_options(${NX_GAME} PRIVATE -fvisibility=hidden -fno-semantic-interposition -march=armv8-a+crypto)
     # The glue's ANativeActivity_onCreate must be exported. 16 KB page alignment: Android 15+ devices with 16 KB pages.
     target_link_options(${NX_GAME} PRIVATE -u ANativeActivity_onCreate -Wl,-z,max-page-size=16384)
 elseif(APPLE)

@@ -77,6 +77,16 @@ bool touch_enabled() {
     return on;
 }
 
+// This is intended for TV builds where controller-only gameplay is expected;
+// the on-screen button layout is not drawn and touch events are ignored.
+bool touch_tv_mode() {
+    static const bool on = [] {
+        const char* e = std::getenv("NX_TV_MODE");
+        return e && e[0] == '1';
+    }();
+    return on;
+}
+
 // NX_TOUCH_MIRROR=1 (left-handed): the stick takes the right half of the screen instead of the left.
 bool touch_mirrored() {
     static const bool on = [] {

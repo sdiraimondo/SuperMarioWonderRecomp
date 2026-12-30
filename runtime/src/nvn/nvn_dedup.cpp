@@ -60,9 +60,11 @@ Upload dedup_upload(const uint8_t* p, uint64_t size, uint64_t padded, uint64_t a
     Upload u = upload_alloc(padded, align);
     std::memcpy(u.ptr, p, size);
     if (padded > size) std::memset(u.ptr + size, 0, padded - size);
+    g_copied += padded;
+    // A staging buffer (the ring was full, nvn_frames.cpp) is freed with its part: do not cache it for the submit.
+    if (!upload_in_ring(u)) return u;
     g_copies[p] = {size, padded, u};
     f = {p, g_generation, {size, padded, u}};
-    g_copied += padded;
     return u;
 }
 

@@ -151,7 +151,9 @@ bool make_shader_info(const uint8_t* code, const uint8_t* control, std::vector<u
     out.hash = shader_hash(code, c.code_size);
     if (!reflect_spirv(spirv.data(), spirv.size(), out.refl, error)) return false;
     out.stage = out.refl.stage;
+#ifdef NX_SHADERS_STANDALONE
     out.spirv = std::move(spirv);
+#endif
     if (c.const_size) {
         if (uint64_t(c.const_offset) + c.const_size > c.code_size) return fail("constant data outside the code block");
         out.constants.assign(code + c.const_offset, code + c.const_offset + c.const_size);
@@ -303,6 +305,57 @@ const ShaderInfo* shader_for(uint64_t code_host, uint64_t control) {
     slot = std::move(info);
     return slot.get();
 }
+
+std::vector<uint32_t> shader_words(const ShaderInfo* s) {
+    if (!s) return {};
+    std::string bytes;
+    if (!read_whole(plat::data_root() + "/spirv/" + s->hash + ".spv", bytes) || bytes.size() % 4 || bytes.empty())
+        return {};
+    std::vector<uint32_t> words(bytes.size() / 4);
+    std::memcpy(words.data(), bytes.data(), bytes.size());
+    return words;
+}
+
+size_t shader_cache_count() {
+    Cache& k = cache();
+    std::lock_guard lk(k.lock);
+    return k.by_hash.size();
+}
+
+// Estimate of the host memory held by the shader cache, under the cache lock.
+void shader_cache_log() {
+    Cache& k = cache();
+    std::lock_guard lk(k.lock);
+    uint64_t entries = 0, info_bytes = 0, refl_bytes = 0, constants_bytes = 0, strings_bytes = 0;
+    for (auto& [hash, info] : k.by_hash) {
+        if (!info) continue;
+        entries++;
+        strings_bytes += hash.size() + 1;
+        strings_bytes += info->refl.entry.size() + 1;
+        refl_bytes += info->refl.bindings.size() * sizeof(DescriptorBinding);
+        refl_bytes += info->refl.inputs.size() * sizeof(ShaderIo);
+        refl_bytes += info->refl.outputs.size() * sizeof(ShaderIo);
+        refl_bytes += info->refl.builtins_in.size() * sizeof(uint32_t);
+        refl_bytes += info->refl.builtins_out.size() * sizeof(uint32_t);
+        constants_bytes += info->constants.size();
+        info_bytes += sizeof(ShaderInfo);
+    }
+    uint64_t resources_bytes = 0;
+    for (auto& [h, r] : k.resources)
+        resources_bytes += h.size() + 1 + r.size() + 1;
+    uint64_t map_bytes = entries * (sizeof(std::string) + sizeof(std::unique_ptr<ShaderInfo>)) +
+                         k.resources.size() * (sizeof(std::string) + sizeof(std::string));
+    uint64_t total = info_bytes + refl_bytes + constants_bytes + strings_bytes + resources_bytes + map_bytes;
+    log("nvn/vk: shader cache: %llu entries, %.1f MB total (ShaderInfo %.1f, reflection %.1f, constants %.1f, "
+        "strings %.1f, results.tsv %.1f, maps %.1f)",
+        (unsigned long long)entries, double(total) / 1e6, double(info_bytes) / 1e6,
+        double(refl_bytes) / 1e6, double(constants_bytes) / 1e6, double(strings_bytes) / 1e6,
+        double(resources_bytes) / 1e6, double(map_bytes) / 1e6);
+}
+
+#else  // NX_SHADERS_STANDALONE
+
+std::vector<uint32_t> shader_words(const ShaderInfo* s) { return s ? s->spirv : std::vector<uint32_t>{}; }
 
 #endif  // NX_SHADERS_STANDALONE
 

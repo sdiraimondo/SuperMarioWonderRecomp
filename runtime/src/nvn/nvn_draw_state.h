@@ -86,6 +86,9 @@ void dedup_invalidate(const uint8_t* p, uint64_t size);  // guest bytes written 
 void dedup_log();
 // nvn_written.cpp: compute results within a submit (docs/nvn/GLITCH-PLAN.md G5), one copy per written guest range.
 bool written_separate();  // NX_COMPUTE_SEPARATE=1: a copy per binding, as before
+// nvn_sets.cpp: zero padding behind a binding (want) where needed; 16 bytes where robustBufferAccess bound-checks
+// reads and discards out-of-range writes (Vulkan on NVIDIA/Intel/Adreno; Apple always pads).
+uint64_t buffer_pad_min(uint64_t want);
 // A dispatch's storage binding it writes: the range's copy (made, reused or merged), kAlign aligned.
 Upload written_bind(VkCommandBuffer cb, const uint8_t* p, uint64_t size, uint64_t padded);
 // Bytes read by later work: the written copy when [p, p + size) meets one (may end the render pass), else false.

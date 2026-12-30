@@ -14,7 +14,13 @@
 #include <unordered_map>
 #include <vector>
 
+#if !defined(_WIN32)
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
+
 #include <nx/game.h>
+#include <nx/vamm_ffi.h>
 
 #include "kernel_state.h"
 #include "platform.h"
@@ -412,6 +418,110 @@ uint32_t create_main_thread(uint64_t stack_size) {
 }
 
 
+// ---- guest memory accounting ---------------------------------------------------------------------------------
+// Which kernel calls commit the guest address space, how much and from where (guest_mem_log, from the NVN frame
+// log): MapMemory copies source to destination without making the source inaccessible here, so its source size is
+// accounted too. NX_TRACE_MEM=1 (or N) logs the first N calls (200 at least).
+namespace {
+enum GuestMemOp {
+    kMemSetHeap, kMemMap, kMemUnmap, kMemMapPhys, kMemUnmapPhys, kMemMapShared, kMemUnmapShared, kMemMapTransfer,
+    kMemUnmapTransfer, kMemOps
+};
+constexpr const char* kMemOpName[kMemOps] = {
+    "SetHeapSize", "MapMemory", "UnmapMemory", "MapPhysicalMemory", "UnmapPhysicalMemory",
+    "MapSharedMemory", "UnmapSharedMemory", "MapTransferMemory", "UnmapTransferMemory"};
+constexpr bool is_mem_map(GuestMemOp op) {
+    return op == kMemMap || op == kMemMapPhys || op == kMemMapShared || op == kMemMapTransfer;
+}
+struct MemSite {
+    uint64_t calls = 0, bytes = 0;
+};
+struct GuestMemOpStats {
+    uint64_t calls = 0, bytes = 0, live = 0, max_call = 0, failed = 0;
+    uint64_t src_heap = 0, src_alias = 0, src_stack = 0, src_other = 0;
+    std::unordered_map<uint64_t, MemSite> sites;  // caller LR -> calls, bytes
+};
+struct GuestMemState {
+    std::mutex lock;
+    GuestMemOpStats ops[kMemOps];
+    uint64_t heap_high = 0, traced = 0, trace_cap = 0;
+    bool trace = false, init = false;
+} g_gmem;
+
+void guest_mem_note(GuestMemOp op, uint64_t size, uint64_t lr, uint32_t rc, uint64_t addr, uint64_t src) {
+    std::lock_guard lk(g_gmem.lock);
+    if (!g_gmem.init) {
+        g_gmem.init = true;
+        const char* e = std::getenv("NX_TRACE_MEM");
+        if (e && e[0] && !(e[0] == '0' && !e[1])) {
+            g_gmem.trace = true;
+            int n = std::atoi(e);
+            g_gmem.trace_cap = n > 200 ? uint64_t(n) : 200;
+        }
+    }
+    GuestMemOpStats& s = g_gmem.ops[op];
+    s.calls++, s.bytes += size, s.max_call = std::max(s.max_call, size);
+    MemSite& site = s.sites[lr];
+    site.calls++, site.bytes += size;
+    if (rc) s.failed++;
+    if (op == kMemSetHeap && !rc) g_gmem.heap_high = std::max(g_gmem.heap_high, size);
+    if (is_mem_map(op)) {
+        s.live += size;
+        if (op == kMemMap || op == kMemMapPhys || op == kMemMapShared || op == kMemMapTransfer) {
+            const uint64_t a = op == kMemMap ? src : addr;
+            if (a >= kHeapBase && a < kHeapBase + kHeapMax) s.src_heap += size;
+            else if (a >= g_alias_base && a < g_alias_base + kAliasSize) s.src_alias += size;
+            else if (a >= kStackBase && a < kStackBase + kStackSize) s.src_stack += size;
+            else s.src_other += size;
+        }
+    } else if (op != kMemSetHeap) {  // the unmap of the map just before it
+        GuestMemOpStats& m = g_gmem.ops[op - 1];
+        m.live = m.live > size ? m.live - size : 0;
+    }
+    if (g_gmem.trace && g_gmem.traced < g_gmem.trace_cap) {
+        g_gmem.traced++;
+        log("guest mem trace: %s size %.1f KB addr %llx src %llx rc %u from %s", kMemOpName[op],
+            double(size) / 1024.0, (unsigned long long)addr, (unsigned long long)src, rc, describe(lr).c_str());
+    }
+}
+}  // namespace
+
+void guest_mem_log() {
+    std::lock_guard lk(g_gmem.lock);
+    for (int i = 0; i < kMemOps; i++) {
+        const GuestMemOpStats& s = g_gmem.ops[i];
+        if (!s.calls) continue;
+        std::vector<std::pair<uint64_t, MemSite>> v(s.sites.begin(), s.sites.end());
+        std::sort(v.begin(), v.end(), [](const auto& a, const auto& b) { return a.second.bytes > b.second.bytes; });
+        char sites[320] = "";
+        size_t used = 0;
+        for (size_t k = 0; k < v.size() && k < 2; k++) {
+            int n = std::snprintf(sites + used, sizeof(sites) - used, "%s%s (%llu calls, %.1f MB)",
+                                  k ? ", " : "", describe(v[k].first).c_str(), (unsigned long long)v[k].second.calls,
+                                  double(v[k].second.bytes) / 1e6);
+            if (n < 0 || size_t(n) >= sizeof(sites) - used) break;
+            used += size_t(n);
+        }
+        if (i == kMemSetHeap) {
+            log("guest mem: SetHeapSize: %llu calls (%.1f MB high water, %.1f MB last; failed %llu)%s%s",
+                (unsigned long long)s.calls, double(g_gmem.heap_high) / 1e6, double(s.max_call) / 1e6,
+                (unsigned long long)s.failed, sites[0] ? "; " : "", sites);
+            continue;
+        }
+        if (is_mem_map(GuestMemOp(i)))
+            log("guest mem: %s: %llu calls, %.1f MB total, %.1f MB live, max call %.1f MB, failed %llu; from heap "
+                "%.1f, alias %.1f, stack %.1f, other %.1f MB%s%s",
+                kMemOpName[i], (unsigned long long)s.calls, double(s.bytes) / 1e6, double(s.live) / 1e6,
+                double(s.max_call) / 1e6, (unsigned long long)s.failed, double(s.src_heap) / 1e6,
+                double(s.src_alias) / 1e6, double(s.src_stack) / 1e6, double(s.src_other) / 1e6,
+                sites[0] ? "; " : "", sites);
+        else
+            log("guest mem: %s: %llu calls, %.1f MB total, max call %.1f MB, failed %llu%s%s", kMemOpName[i],
+                (unsigned long long)s.calls, double(s.bytes) / 1e6, double(s.max_call) / 1e6,
+                (unsigned long long)s.failed, sites[0] ? "; " : "", sites);
+    }
+}
+
 // ---- dispatch -------------------------------------------------------------------------------------------------
 
 static void write_meminfo(uint64_t p, const VmInfo& v) {
@@ -433,13 +543,16 @@ static void svc_impl(CPU& c, uint32_t imm, uint64_t pc) {
             uint64_t size = c.x[1];
             if (size > kHeapMax) {
                 rc = 0xD001;
+                guest_mem_note(kMemSetHeap, size, c.x[30], rc, kHeapBase, 0);
                 break;
             }
             if (size > g_heap_size) commit(kHeapBase + g_heap_size, size - g_heap_size);
+            else if (size < g_heap_size) decommit(kHeapBase + size, g_heap_size - size);  // shrink: free physical pages
             vm_set(kHeapBase, kHeapMax, kMemInaccessible, 0);
             if (size) vm_set(kHeapBase, size, kMemHeap, 3);
             g_heap_size = size;
             c.x[1] = kHeapBase;
+            guest_mem_note(kMemSetHeap, size, c.x[30], rc, kHeapBase, 0);
             break;
         }
         case 0x02:  // SetMemoryPermission
@@ -450,6 +563,7 @@ static void svc_impl(CPU& c, uint32_t imm, uint64_t pc) {
             commit(dst, size);
             std::memcpy(reinterpret_cast<void*>(dst), reinterpret_cast<void*>(src), size);
             vm_set(dst, size, dst - kStackBase < kStackSize ? kMemStack : kMemAlias, 3);
+            guest_mem_note(kMemMap, size, c.x[30], rc, dst, src);
             break;
         }
         case 0x05: {  // UnmapMemory(dst, src, size)
@@ -457,6 +571,7 @@ static void svc_impl(CPU& c, uint32_t imm, uint64_t pc) {
             std::memcpy(reinterpret_cast<void*>(src), reinterpret_cast<void*>(dst), size);
             decommit(dst, size);
             vm_set(dst, size, kMemFree, 0);
+            guest_mem_note(kMemUnmap, size, c.x[30], rc, dst, src);
             break;
         }
         case 0x06: {  // QueryMemory(meminfo*, pageinfo*, addr)
@@ -567,9 +682,11 @@ static void svc_impl(CPU& c, uint32_t imm, uint64_t pc) {
                 break;
             }
             rc = map_shared_memory(*s, c.x[1], c.x[2]);
+            guest_mem_note(kMemMapShared, c.x[2], c.x[30], rc, c.x[1], 0);
             break;
         }
         case 0x14:  // UnmapSharedMemory
+            guest_mem_note(kMemUnmapShared, c.x[2], c.x[30], rc, c.x[1], 0);
             break;
         case 0x15: {  // CreateTransferMemory(addr x1, size x2, perm w3) -> handle
             auto tm = std::make_shared<KTransferMemory>();
@@ -649,10 +766,14 @@ static void svc_impl(CPU& c, uint32_t imm, uint64_t pc) {
         case 0x2C:  // MapPhysicalMemory(addr, size)
             commit(c.x[0], c.x[1]);
             vm_set(c.x[0], c.x[1], kMemHeap, 3);
+            nx_vamm_track_map(c.x[0], c.x[1]);
+            guest_mem_note(kMemMapPhys, c.x[1], c.x[30], rc, c.x[0], 0);
             break;
         case 0x2D:  // UnmapPhysicalMemory
             decommit(c.x[0], c.x[1]);
-            vm_set(c.x[0], c.x[1], c.x[0] - kAliasBase < kAliasSize ? kMemFree : kMemInaccessible, 0);
+            vm_set(c.x[0], c.x[1], c.x[0] - g_alias_base < kAliasSize ? kMemFree : kMemInaccessible, 0);
+            nx_vamm_track_unmap(c.x[0]);
+            guest_mem_note(kMemUnmapPhys, c.x[1], c.x[30], rc, c.x[0], 0);
             break;
         case 0x34:
             rc = svc_wait_for_address(c.x[0], uint32_t(c.x[1]), int32_t(c.x[2]), int64_t(c.x[3]));
@@ -673,9 +794,11 @@ static void svc_impl(CPU& c, uint32_t imm, uint64_t pc) {
         }
         case 0x51:  // MapTransferMemory(handle, addr, size, perm)
             rc = map_transfer_memory(uint32_t(c.x[0]), c.x[1], c.x[2]);
+            guest_mem_note(kMemMapTransfer, c.x[2], c.x[30], rc, c.x[1], 0);
             break;
         case 0x52:  // UnmapTransferMemory(handle, addr, size)
             rc = unmap_transfer_memory(uint32_t(c.x[0]), c.x[1], c.x[2]);
+            guest_mem_note(kMemUnmapTransfer, c.x[2], c.x[30], rc, c.x[1], 0);
             break;
         default:
             log("unhandled svc %#x from %s (x0 %llx x1 %llx x2 %llx)", imm, describe(pc).c_str(),

@@ -1,13 +1,18 @@
 // Guest address space on the host: fixed reserved ranges, commit on demand, and a Horizon-style memory map
 // for svcQueryMemory.
+#include <algorithm>
+#include <cstdio>
 #include <map>
 #include <mutex>
+#include <vector>
 
 #include <nx/runtime.h>
 
 #include "platform.h"
 
 namespace nx {
+
+uint64_t g_alias_base = kAliasBase;  // memory_init() moves it when kAliasBase is taken (Shield: linker64 sits there)
 
 namespace {
 
@@ -21,12 +26,78 @@ void reserve(uint64_t addr, uint64_t size, const char* what) {
               (unsigned long long)size);
 }
 
+// The first stretch of at least `size` bytes with no mapping at all in [lo, hi), read from /proc/self/maps;
+// 0 when the process has no such gap. Used to place the alias region where the device left it free.
+uint64_t find_free_gap(uint64_t lo, uint64_t hi, uint64_t size) {
+    FILE* f = std::fopen("/proc/self/maps", "r");
+    if (!f) return 0;
+    std::vector<std::pair<uint64_t, uint64_t>> m;
+    char line[512];
+    while (std::fgets(line, sizeof line, f)) {
+        unsigned long long s = 0, e = 0;
+        if (std::sscanf(line, "%llx-%llx", &s, &e) == 2) m.push_back({s, e});
+    }
+    std::fclose(f);
+    std::sort(m.begin(), m.end());
+    uint64_t cur = lo;
+    for (auto& b : m) {
+        if (b.second <= cur) continue;  // entirely below
+        if (b.first >= hi) break;       // entirely above (sorted)
+        if (b.first > cur) {
+            uint64_t gap_end = std::min(b.first, hi);
+            if (gap_end - cur >= size) return cur;
+        }
+        cur = std::max(cur, b.second);
+        if (cur >= hi) break;
+    }
+    if (hi > cur && hi - cur >= size) return cur;
+    return 0;
+}
+
 }  // namespace
 
 void memory_init() {
     reserve(kModuleBase, 0x20000000, "modules");
     reserve(kHeapBase, kHeapMax, "heap");
-    reserve(kAliasBase, kAliasSize, "alias");
+#ifdef NX_TARGET_SHIELD
+    // Shield: the alias region has a fixed base at 0xebad7000 and is file-backed
+    // (wonder_alias_sparse). MAP_FIXED_NOREPLACE is used so that if something is
+    // already mapped at that address, the range is refused and we fall back to
+    // finding a free gap below the stack, as the Shield's linker64 lives at
+    // 0x2d7… inside 0x20..0x30.
+    if (!plat::reserve(kShieldAliasBase, kShieldAliasSize)) {
+        // Something is mapped at kShieldAliasBase on this Shield device configuration:
+        // take the first free gap of the same size below the stack region instead.
+        g_alias_base = find_free_gap(kAddressSpaceBase, kStackBase, kAliasSize);
+        if (!g_alias_base || !plat::reserve(g_alias_base, kAliasSize))
+            fatal("cannot reserve alias at %llx (+%llx): the range is in use", (unsigned long long)kAliasBase,
+                  (unsigned long long)kAliasSize);
+        log("memory: Shield alias region %llx (+%llx) is in use on this device: using %llx (+%llx) instead",
+            (unsigned long long)kShieldAliasBase, (unsigned long long)kShieldAliasSize,
+            (unsigned long long)g_alias_base, (unsigned long long)kAliasSize);
+    } else {
+        g_alias_base = kShieldAliasBase;
+        log("memory: Shield alias region reserved at 0x%llx (+%llx KiB)",
+            (unsigned long long)kShieldAliasBase, (unsigned long long)kShieldAliasSize / 1024);
+    }
+#else
+    // Portable: try the default alias base first; if occupied, fall back to finding
+    // a free gap below the stack region. This applies to other Android devices and
+    // desktop Linux hosts.
+    if (!plat::reserve(kAliasBase, kAliasSize)) {
+        // Something is mapped at kAliasBase on this device: the Shield's 4.9 kernel puts linker64 at 0x2d7…,
+        // inside 0x20..0x30 (and there MAP_FIXED_NOREPLACE acts as a hint, so an occupied range is refused).
+        // The guest learns the alias region from svcGetInfo, so take the first free gap of the same size
+        // below the stack region instead.
+        g_alias_base = find_free_gap(kAddressSpaceBase, kStackBase, kAliasSize);
+        if (!g_alias_base || !plat::reserve(g_alias_base, kAliasSize))
+            fatal("cannot reserve alias at %llx (+%llx): the range is in use", (unsigned long long)kAliasBase,
+                  (unsigned long long)kAliasSize);
+        log("memory: alias region %llx (+%llx) is in use on this device: using %llx (+%llx) instead",
+            (unsigned long long)kAliasBase, (unsigned long long)kAliasSize, (unsigned long long)g_alias_base,
+            (unsigned long long)kAliasSize);
+    }
+#endif
     reserve(kStackBase, kStackSize, "stack");
     reserve(kKernelBase, kKernelSize, "kernel");
     // The thunk range only names HLE functions: calls to it are dispatched by address (loader.cpp) and nothing is ever
@@ -38,9 +109,9 @@ void memory_init() {
     // Only the alias and stack regions are free for the guest to pick addresses in (nn::os maps shared memory,
     // transfer memory and thread stacks at random free addresses); everything else is reported inaccessible.
     uint64_t end = kAddressSpaceBase + kAddressSpaceSize;
-    vm_set(kAddressSpaceBase, kAliasBase - kAddressSpaceBase, kMemInaccessible, 0);
-    if (kAliasBase + kAliasSize < kStackBase)  // Android: the alias sits below the modules (runtime.h)
-        vm_set(kAliasBase + kAliasSize, kStackBase - (kAliasBase + kAliasSize), kMemInaccessible, 0);
+    vm_set(kAddressSpaceBase, g_alias_base - kAddressSpaceBase, kMemInaccessible, 0);
+    if (g_alias_base + kAliasSize < kStackBase)  // Android: the alias sits below the modules (runtime.h)
+        vm_set(g_alias_base + kAliasSize, kStackBase - (g_alias_base + kAliasSize), kMemInaccessible, 0);
     vm_set(kStackBase + kStackSize, end - (kStackBase + kStackSize), kMemInaccessible, 0);
 }
 

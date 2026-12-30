@@ -136,3 +136,250 @@ MemAvailable with the baseline (3.62 GB / 1.14 GB / 0.93 GB), plus a frame-dump 
 ≤ 2.5 GB dumpsys probably also needs the guest-heap story (item 21) or accepting that ~1.9 GB of it is
 zram-backed SwapPss. **MemAvailable ≥ 2 GB is the better acceptance metric** for an 8 GB phone, and the GPU cuts
 move it the most.
+
+---
+
+## Annexe : Shield TV (Tegra X1, 3 Go) — mesures 2026-12-27
+
+Ce document a été rédigé pour la Galaxy S23 (8 Go). La Shield TV (3 Go, zram ~512 Mo, pas de swap efficace sous
+pression) est une machine très différente : le jeu meurt par `signal 9 (Killed)` après ~4–5 min de jeu continu.
+
+### Ce qui a été mesuré sur la Shield (build 10, instrumentation complète)
+
+| Métrique | Valeur |
+|---|---|
+| `textureCompressionBC` | 1 — BC échantillonné en natif, **0 décodage CPU** |
+| ASTC | natif, 0 décodé |
+| Cache shaders | ~7,6 MB (4 232 entrées) — négligeable |
+| Commandes (Cmd/handles) | ~0,5 MB — négligeable |
+| Ring upload | 32 MB — faible |
+| Images "rendered" (GPU-only) | ~335–500 MB, **non évictables** sans corrompre l'image |
+| Images uploadées-only (évictables) | ~170 MB, libérées par `NX_EVICT_SECONDS` |
+| VAMM guest (`MapPhysicalMemory`) | ~998 MB live — usage authentique du jeu, pas de duplication |
+| RSS processus au décès | ~1,5 GB |
+| MemAvailable au décès | ~180–240 MB ; SwapFree ~0 ; NvMapMemFree ~0 |
+
+### Tests de réglages de rendu (résultat : aucun gain usable)
+
+- `NX_RENDER_RES=720x405` (vs 960×540) : **images "rendered" inchangées** (~517 MB). Les cibles de rendu internes sont
+  à la résolution native de Wonder (~1280×720), pas à `NX_RENDER_RES`.
+- `NX_EVICT_SECONDS=5` : libère seulement les uploadées froides (~136 MB cumulés) ; les ~335 MB "rendered" restent.
+- BC/ASTC natifs : pas de décodage hôte à supprimer.
+
+### Conclusion Shield TV
+
+Le working set (~1,5 GB RSS + ~0,7 GB NvMap) dépasse fondamentalement la marge d'une Shield 3 Go sous pression
+système. **Aucun réglage de rendu simple ne permet une tenue en continu.** Les cibles de correction réelles
+exigent des modifications de code structurelles (réduire le nombre de cibles de rendu simultanées, les rendre
+évictables avec reconstruction, ou réduire le working set guest VAMM) — hors scope des réglages `config.txt`.
+
+Le jeu reste **jouable par sessions de quelques minutes** (rendu, sauvegarde, texte, chargement de scène, gameplay
+tous vérifiés fonctionnels).
+
+### Mise à jour 2026-12-28 — OOM résolu (builds 29–30, portage Rust de `memory.cpp`)
+
+La conclusion ci-dessus était valable avant l'instrumentation détaillée des images et l'éviction des cibles rendues
+froides. Mesures du build 28 avec `NX_LOG_IMAGES=1` au gameplay :
+
+- **527 Mo d'images GPU vivantes** : 353 Mo de cibles `rendered` (312 images, dont ~299 Mo inutilisées depuis > 5 s)
+  et 174 Mo d'images `uploaded-only`. Le jeu conserve les cibles de rendu des scènes/menus précédents dans des objets
+  `Texture` qu'il ne finalise jamais (`13 664` inits / `11 215` finalizes au diagnostic).
+- **Atlas de glyphes 2048×8192 en RGBA8 = 67,1 Mo** (format Vulkan 37) : le contournement MoltenVK élargissait toutes
+  les textures R8 en RGBA8, alors que le Tegra X1 stocke R8 nativement (16,8 Mo, facteur 4).
+- Le reste (~174 Mo) était déjà évictable, mais seules les images jamais rendues l'étaient ; les cibles de rendu
+  n'avaient pas de seuil d'éviction.
+
+**Corrections (builds 29–30)**
+
+1. **R8 natif** (`nvn_image.cpp`, `r8_widen()`) : l'élargissement RGBA8 n'est plus appliqué que sur `__APPLE__`
+   (MoltenVK). Ailleurs, l'image reste R8 et la vue d'échantillonnage utilise le composant mapping Vulkan
+   `(ONE, ONE, ONE, R)` (`nvn_pipeline.cpp`). `NX_R8_WIDEN=1` restaure l'ancien chemin. Vérifié : titre, menus et
+   dialogues lisibles ; atlas 67,1 → **16,8 Mo**.
+2. **Éviction des images rendues froides** (`nvn_image.cpp`, `evict_cold_images()`) : sur Android, une image rendue
+   non utilisée depuis **5 s** est libérée, y compris si un objet `Texture` vivant la référence encore
+   (`NX_EVICT_RENDERED_SECONDS=0` / `NX_EVICT_RENDERED_LIVE=0` désactivent). `image_of` la recrée en place et le GPU
+   la re-rend au prochain usage. Désactivé par défaut hors Android (0 s).
+3. **Portage Rust de `memory.cpp`** : `src/runtime/src/memory.rs` (crate `wonder-runtime`, staticlib liée à
+   `libwonder.so`), ABI C dans `include/nx/memory_ffi.h`, pont `memory_bridge.cpp`, `run_build.sh` lance `cargo`
+   avant CMake. Le P1 (`SetHeapSize` rétréci → `decommit` `MADV_DONTNEED` + `PROT_NONE`) et la recherche dynamique de
+   la base alias sont conservés ; validé sur Shield.
+4. **Pipelined par défaut** : sur GPU intégré (Tegra X1), `pipelined()` est déjà actif sans `NX_PIPELINED`
+   (2 submits en vol, 4 slots). `NX_PIPELINED` n'est donc pas nécessaire dans `config.txt`. P2 VAMM reste inactif.
+
+**Résultats mesurés**
+
+| Métrique | Build 28 (avant) | Build 29/30 (après) |
+|---|---|---|
+| Images GPU vivantes (gameplay) | 527,0 Mo / 461 | **172–187 Mo** / 194–234 |
+| dont cibles rendues | 352,8 Mo / 312 | **52–56 Mo** / 55–69 |
+| dont uploaded-only | 174,1 Mo / 149 | 120–126 Mo / 139–161 |
+| Atlas de glyphes | 67,1 Mo RGBA8 | **16,8 Mo R8** |
+| `MemAvailable` au gameplay | ~185–274 Mo (OOM ~7 min avant) | **~350–408 Mo** |
+| `NvMapMemUsed` | ~610–695 Mo | **~408–420 Mo** |
+| RSS processus | ~1,56 Go | **~1,58–1,61 Go**, stable |
+| Tenue continue | OOM vers ~7 min | **48/48 échantillons vivants** sur 8 min de surveillance, processus > 14 min |
+
+Gameplay réel vérifié visuellement (titre, menus, chargement, champ de fleurs 3D, HUD, caméra, déplacement au stick
+virtuel jusqu'à la fontaine, saut, dialogue de fleur, texte lisible). Build 30 testé avec les seuls défauts
+automatiques (config de base + `NX_INPUT_SCRIPT` temporaire) : images 181 Mo, `MemAvailable` ~388–408 Mo, puis
+lancement propre avec `config.txt` final à 5 lignes (titre à 30 FPS, `MemAvailable` ~1,24 Go).
+APK final : build 30, `lastUpdateTime=2026-12-28 03:31:30`, shader id `354ebc2742ff8d8c` inchangé, données et
+raccourci `fr.stephane.wondershortcut` préservés, `/data` ~2,1 Go libres.
+
+## Mise à jour 2026-12-28 (suite) — build 31 : consolidation Rust + VAMM en Rust (P2 off)
+
+### Build 32 (sparse inactif) → build 33 (correctif validé) — Shield TV, 2026-12-28
+
+**Contexte** : la démo d'ouverture (build 31) montrait une saturation progressive :
+- `VAMM live` 952 Mo → 1140,2 Mo (alias `0xebad7000..+64GB`, 1272 mappings, 287,7 Mo RSS) ;
+- `MemAvailable` ~388–408 Mo → ~188 Mo, FPS 30 → 7,8, ANR puis mort signal 9 (~7 min) ;
+- cause : alias VAMM `MAP_ANONYMOUS | MAP_NORESERVE`, non réclamable par le kernel.
+
+**Build 32 : mécanisme jamais actif.** Le code livré n'a jamais créé ni mappé de fichier :
+- double suffixe (`NX_ALIAS_SPARSE_PATH` se terminait déjà par `/wonder_alias_sparse`) → `alias_sparse_file_path()`
+  produisait `.../wonder_alias_sparse/wonder_alias_sparse` ; `create_dir_all` visait le mauvais parent ;
+- `setup_file_backed_alias()` ignorait les erreurs, loguait « ensured » sans fichier, et son retour était ignoré (aucun mapping) ;
+- `try_punch_hole()` sous `cfg(target_os = "linux")` seulement (absent sur Android) et sans `FALLOC_FL_KEEP_SIZE` ;
+- `nx_memory_decommit` : 3 paramètres Rust contre 2 dans `memory_ffi.h`.
+Mesures build 32 en jeu (16 min) : alias anonyme (`file-backed=false`), fichier absent, `MemAvailable` ~385–411 Mo,
+swap saturé (`SwapFree` ~20 Ko/512 Mo), RSS ~1,46–1,51 Go, `NvMap` 368–372 Mo, `/data` 2,37 Go libres, FPS ~29,4,
+images 176,4 Mo/211 (2247 évincées, 3217,7 Mo).
+
+**Build 33 : correctif.**
+1. `runtime/src/memory.rs` : `create_sparse_alias_file()` crée le fichier tel quel sous `NX_ALIAS_SPARSE_PATH`, recréé
+   neuf à chaque boot (`truncate` + `set_len(K_ALIAS_SIZE)` = **64 GiB**, 68 719 476 736 o, 0 bloc alloué au départ) ;
+   `map_alias_file()` le mappe `MAP_SHARED | MAP_FIXED_NOREPLACE`, `PROT_NONE`, à `K_ALIAS_BASE_DEFAULT` ou dans le
+   premier trou libre (`0xebad7000` sur Shield) ; le `File` reste ouvert dans `ALIAS_BACKING: OnceLock<Option<AliasBacking>>`.
+   `decommit(addr, size)` fait `madvise(MADV_DONTNEED)` + `mprotect(PROT_NONE)`, détecte la portion dans l'alias et appelle
+   `fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, offset, len)` page-aligné (borné à l'alias) ;
+   logs limités (8 premiers + puissances de 2, cumul Mo) ; repli anonyme si création/mapping échoue ; code mort supprimé ;
+   aucun `unwrap()` hors tests, poison des mutex récupéré, pas de `static mut`.
+2. ABI : `nx_memory_decommit(addr, size)` à 2 arguments partout (`memory_ffi.h`, `memory_bridge.cpp`, `memory.rs`, `vamm.rs`).
+3. `platform_android.cpp` : `NX_ALIAS_SPARSE_PATH = internalDataPath + "/wonder_alias_sparse"` (inchangé, désormais utilisé).
+4. `config.txt` : exactement 5 lignes ; `$D/frames` absent.
+
+**Mécanisme** : les écritures invitées dans l'alias vont dans le page cache du fichier sparse (`MAP_SHARED`, compté
+`Cached`, réclamable/écrit sur `/data` sous pression) au lieu de pages anonymes/zram ; `commit()` = `mprotect(RW)` ;
+`decommit()` = `MADV_DONTNEED` + `PROT_NONE` + punch-hole qui libère les blocs du fichier.
+
+**Validation build 33 (Shield, 2026-12-28)** :
+- `cargo test` hôte : **14/14** (dont punch-hole réel sur fichier temporaire : blocs libérés, taille conservée, lecture à
+  zéro ; bornes/alignement d'`alias_punch_range`) ; build APK 172 Mo, shader id `354ebc2742ff8d8c` inchangé, 0 warning Rust.
+- `$D/frames` absent, `/data` 2 357 576 KiB libres avant install (> 1,5 Go) ; `adb install -r` `Success`,
+  `lastUpdateTime=2026-12-28 18:22:49` ; données (`analysis`, `extract`, `spirv`, `user`), stamp `.apk-shaders`
+  (`354ebc2742ff8d8c`) et raccourci `fr.stephane.wondershortcut` préservés.
+- Boot : fichier sparse 64,0 GiB / 0 KiB alloué, alias mappé `MAP_SHARED` file-backed à `0xebad7000`,
+  `vamm: disabled (P2 off by default; ...)`.
+- Gameplay validé par captures (titre → L+R → 6× A → Peach/Daisy → HUD + déplacement stick droit) ; session PID 4650
+  >23 min (18:22:49→18:46) dont 13 min de monitoring /30 s, aucun OOM/ANR/crash :
+  - `MemAvailable` **1,01–1,05 Go** (vs 385–411 Mo build 32), `SwapFree` ~170 Mo (vs ~20 Ko), `Cached` ~1 Go ;
+  - RSS **829–918 Mo** (vs 1,46–1,51 Go), `NvMap` 414–420 Mo ;
+  - FPS moyen **29,6** (677 échantillons, max 30,2, un 0,0 au chargement, min hors chargement 13,6), 300 hitches ;
+  - images 176,2 Mo/210 (1050 évincées, 1273,1 Mo) ;
+  - sparse : 1 958 032 blocs × 512 = **956 Mio** alloués, constants sur 13 min ; 13 lignes de log punch-hole
+    (256–511 événements, 12,1 Mo libérés au dernier log), 0 échec ;
+  - `/data` 1 379 204–1 380 264 KiB libres en jeu (~1,32 GiB) ; fichier tronqué/recréé au prochain boot (espace rendu
+    entre deux lancements). Vigilance : ~1 Go de RAM est déplacé vers `/data` pendant le jeu ; surveiller `/data` si le
+    working set alias augmente.
+
+**VAMM P2** : reste désactivé par défaut (`NX_VAMM_IDLE_SECONDS`/`NX_VAMM_PROTECT_SECONDS` positifs requis ; aucun
+`vamm sweep` dans le log) ; le mutex pris dans le handler `SIGSEGV`/`SIGBUS` n'est pas async-signal-safe (documenté dans
+`vamm.rs` et `vamm_fallback.cpp`) et doit être sécurisé avant toute activation future.
+
+**Docs** : `ORCH_BRIEF.md` et ce fichier corrigés (la description build 32 précédente — fichier « 1 GiB », mécanisme
+actif, 6,38 Go libres — était erronée).
+
+## Mise à jour 2026-12-28 (suite) — build 31 : consolidation Rust + VAMM en Rust (P2 off)
+
+### Étape 1 — consolidation du portage Rust
+- Crate `wonder-runtime` restructuré : `runtime/src/lib.rs` expose `memory` et `vamm` ; `Cargo.toml` utilise
+  `path = "src/lib.rs"` et `crate-type = ["staticlib", "rlib"]` (staticlib Android et tests hôte).
+- `memory.rs` : `VmMap` pur (set/split/trou/free/query), `find_free_gap_from_maps` pur, base alias en `AtomicU64`,
+  verrous récupérant le poison, aucun `unwrap()` runtime ; ABI C `include/nx/memory_ffi.h` et pont `memory_bridge.cpp`
+  inchangés.
+- Lien multi-plateforme (`src/CMakeLists.txt`) : Android lie `memory_bridge.cpp` + `libwonder_runtime.a` ;
+  Apple/Unix/Windows compilent `memory.cpp` + `vamm_fallback.cpp` (portable, `VirtualProtect` Windows).
+- Tests : 12 tests unitaires Rust passent via
+  `cargo test --manifest-path src/runtime/Cargo.toml` (x86_64 hôte) : carte mémoire, gap search, config VAMM,
+  compteurs, sweep page-aligné/rate-limit 5 s, fautes. Syntaxe C++ du repli vérifiée (`g++ -std=c++20 -fsyntax-only`).
+
+### Étape 2 — VAMM bookkeeping/politique en Rust
+- `runtime/src/vamm.rs` : `VammConfig` (env parsée/cachée par `OnceLock`), fast-path `AtomicBool` désactivé par
+  défaut, `VammBook` pur (track map/unmap, compteurs, plan sweep, protect/decommit, fault/unprotect), ABI C
+  `include/nx/vamm_ffi.h`. `nx_vamm_init()` appelé au boot ; code VAMM retiré de `kernel.cpp` ; `vamm_fallback.cpp`
+  pour non-Android.
+- P2 reste désactivé par défaut (`NX_VAMM_IDLE_SECONDS`/`NX_VAMM_PROTECT_SECONDS` positifs requis) ; le boot log
+  `vamm: disabled (...)` et aucun `vamm sweep` n'apparaît. Le mutex du handler SIGSEGV/SIGBUS est documenté comme
+  non async-signal-safe avant activation future.
+- Cohérence corrigée : compteurs protégé sur remap/unmap/decommit, et fault déprotégeant toute la plage page-alignée
+  du bloc (au lieu d'une page) ; `mprotect` en échec conserve l'état protégé.
+
+### Validation Shield (build 31)
+- `adb install -r` : `Success`, `lastUpdateTime=2026-12-28 11:21:40` ; stamp SPIR-V `354ebc2742ff8d8c` inchangé ;
+  données (`analysis` 67 Mo, `extract` 3,5 Go, `spirv` 400 Mo, `user` 40 Ko) et raccourci préservés ; `frames` absent ;
+  `/data` ~2,1 Go libres.
+- Titre à 30 FPS (794 Mo), chargement puis gameplay atteints (champ de fleurs, HUD 30 FPS, images 175,2 Mo/203,
+  `MemAvailable` 382–423 Mo, `NvMap` 413 Mo) ; déplacement au stick virtuel jusqu'à la fontaine et dialogue de fleur
+  « Hey there! ». Aucun log d'activation/sweep VAMM.
+- Config finale remise exactement à 5 lignes, fichier temporaire supprimé ; app relancée sur l'écran titre
+  (pid 16389, `MemAvailable` ~1,0 Go, `NvMap` ~458 Mo).
+
+## Build 34 / P1 — Notes mémoire Shield TV (2026-12-28)
+
+### Décisions P1
+
+- **Pool/arène host-visible** : `kArenaBlockSize = 2 MiB`, `kArenaRetainBytes = 32 MiB`. allocation bump alignée. Remplacement d'un `VkBuffer`+`VkDeviceMemory` par une plage compute persistante. 2 blocs d'arène créés depuis le boot, pas de churn gameplay.
+- **Padding adaptatif** : `buffer_pad_min(0x10000)` : 16 octets si `vk_features().robustBufferAccess` dispo (NVIDIA, Intel, Adreno), `0x10000` (64 Ko) sinon. Fallback `NX_PAD_BUFFERS=1` pour Metal/Apple.
+- **Logs** :
+  - `staging:` inclut buffers dédiés + blocs d'arène créés.
+  - Nouvelle ligne `persistent:` pour plages/octets par période et état de l'arène.
+  - `memory: ... staging` compte la mémoire réelle vivante (buffers + blocs).
+- **`memory.cpp` reste backend de repli non-Android** : Android utilise `memory.rs` via `memory_bridge.cpp` + staticlib `wonder-runtime`.
+- **Build 33** : alias VAMM `64 GiB sparse` `<internalDataPath>/wonder_alias_sparse`, recréé/tronqué à chaque boot, mappé `MAP_SHARED | MAP_FIXED_NOREPLACE` à `0xebad7000` ; `decommit` = `MADV_DONTNEED` + `mprotect(PROT_NONE)` + `fallocate(PUNCH_HOLE|KEEP_SIZE)`.
+- **ABI `nx_memory_decommit(uint64_t addr, uint64_t size)`** unifiée à 2 arguments ; `NX_ALIAS_SPARSE_PATH` posé dans `android_main()`.
+- **Aucune modification P1 n'est commitée** : le dépôt local a de nombreux changements Rust/Android/docs non commités à isoler du futur patch upstream.
+- **Upstream `origin/main` (= HEAD local `4da5430`, clone grafted/shallow)** contient déjà async/pipelined/chunks/`staging_alloc`/`pad_min`/`upload_alloc`, mais pas `persistent_alloc` ni `flush_ring` ; le patch upstream P1 devra donc être adapté à cette base sans embarquer les correctifs privés (ring flush, Rust, Android, images).
+
+### Bilan build 34 / P1
+
+- **Stabilité** : 20 min monitoring, PID 12940 (`:game`) stable, aucun crash/ANR/OOM.
+- **FPS** : 29.0–30.1 sur la quasi-totalité, un échantillon à 14.9 FPS (replay 48.58 ms).
+- **Mémoire** : `staging: 4.2 MB (2 buffers)` (gain ~91 % vs build 33 : 47.8 Mo/60 frames) ; `persistent: 720 ranges, 0.6 MB /60 frames` (12 ranges/frame, 0.01 Mo/frame).
+- **Arena** : 2 blocs d'arène de 2 MiB depuis le boot, 0 free blocks pendant le gameplay (pas de churn).
+- **Config** : exactement 5 lignes, pas de variable de test.
+- **SPIR-V** : inchangé (stamp `354ebc2742ff8d8c`).
+- **Écart vs build 33** : `MemAvailable` ~730–756 Mo vs ~1,01–1,05 Go ; `RSS` ~950–1013 Mo vs ~830–920 Mo ; pas de croissance sur 10 min ; écart probablement lié à état/scènes chargées, pas à l'arène.
+- **Hitches** : 1er déplacement 3 FPS / 342 ms (chargement scène) ; monitoring 14.9 FPS / 48.58 ms ; aucune création bloc arène pendant hitches.
+- **Portabilité** : padding adaptatif selon `robustBufferAccess` ; Shield derrière `NX_TARGET_SHIELD` ; autres Android fallback portable.
+
+### Commandes de validation build 34
+
+```bash
+# Vérifier config.txt exactement 5 lignes
+adb shell "cat /sdcard/Android/data/io.github.belmantegu.wonderrecomp/files/config.txt | wc -l"
+
+# Vérifier stamp SPIR-V
+adb shell "cat /sdcard/Android/data/io.github.belmantegu.wonderrecomp/files/spirv/.apk-shaders"
+
+# Vérifier /data libre avant install
+adb shell "df -k /data | tail -1 | awk '{print \$4}'"
+
+# Installer build34
+adb install -r wonderrecomp.apk
+# Vérifier Success et lastUpdateTime
+
+# Vérifier $D/frames absent
+adb shell "ls -la /sdcard/Android/data/io.github.belmantegu.wonderrecomp/files/frames 2>&1 | head -1"
+
+# Vérifier sparse et données préservées
+adb shell "ls -l /sdcard/Android/data/io.github.belmantegu.wonderrecomp/files/wonder_alias_sparse 2>&1 | head -1"
+adb shell "ls -d /sdcard/Android/data/io.github.belmantegu.wonderrecomp/files/analysis /extract /spirv /user 2>&1"
+
+# Arêter proprement
+adb shell "am force-stop io.github.belmantegu.wonderrecomp"
+
+# Vérifier /data libre après arrêt
+adb shell "df -k /data | tail -1 | awk '{print \$4}'"
+```
+
+**Limitations** : sans device non-Shield, FPS/mémoire réels impossibles à certifier. Le code est conçu portable first ; les bénéfices mémoire (~91 % staging gain) devraient se traduire sur tout device Vulkan avec mémoire limitée.

@@ -53,10 +53,17 @@ constexpr uint64_t kThunkBase = 0x6F00000000ull;
 #endif
 // kKernelBase: TLS pages, main thread stack (memory we hand out). kThunkBase: HLE function addresses (never mapped).
 
+// The alias region's base, chosen by memory_init(): kAliasBase where that range is free (the usual case), else the
+// first free gap of kAliasSize the process has (the Shield's 4.9 kernel maps linker64 at 0x2d7…, inside
+// kAliasBase..+kAliasSize, and reserves it first). The guest learns the region from svcGetInfo, so moving it is safe.
+extern uint64_t g_alias_base;
+
 void memory_init();
 bool commit(uint64_t addr, uint64_t size);   // make [addr, addr+size) read/write
 void decommit(uint64_t addr, uint64_t size);
 uint64_t kernel_alloc(uint64_t size, uint64_t align = 0x1000);  // from the kernel region
+// Guest memory syscall accounting (kernel.cpp): periodic summary of MapMemory/MapPhysicalMemory/SetHeapSize.
+void guest_mem_log();
 
 // Horizon memory states for QueryMemory.
 enum MemState : uint32_t {
@@ -82,7 +89,7 @@ VmInfo vm_query(uint64_t addr);
 struct LoadedModule {
     const ModuleInfo* info;
     uint64_t base, size;
-    Fn* table;  // text offset / 4 -> function
+    void* table;  // lazy function lookup table (loader.cpp)
 };
 
 void load_modules(const ModuleInfo* const* mods, size_t count, const std::string& data_dir);

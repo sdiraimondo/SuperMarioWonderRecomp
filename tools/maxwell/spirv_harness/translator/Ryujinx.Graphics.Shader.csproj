@@ -26,15 +26,25 @@
 
   <!-- Patched files: upstream path (relative to the shader project) and the patch that applies to it. -->
   <ItemGroup>
-    <ShaderPatch Include="spirv-else-if.patch" File="CodeGen/Spirv/SpirvGenerator.cs" />
-    <ShaderPatch Include="spirv-fmz.patch" File="Instructions/InstEmitFloatArithmetic.cs" />
+    <ShaderPatch Include="spirv-else-if.patch">
+      <File>CodeGen/Spirv/SpirvGenerator.cs</File>
+    </ShaderPatch>
+    <!-- Kept for later, not applied (the pre-regression reference set did not have them either):
+    <ShaderPatch Include="spirv-fmz.patch">
+      <File>Instructions/InstEmitFloatArithmetic.cs</File>
+    </ShaderPatch>
+    <ShaderPatch Include="spirv-nan.patch">
+      <File>CodeGen/Spirv/Instructions.cs</File>
+    </ShaderPatch>
+    -->
   </ItemGroup>
 
   <ItemGroup>
+    <!-- The patched copies replace the originals they carry (explicit items: a $(PatchedDir)** glob would be
+         expanded before ApplyShaderPatches has run). -->
     <Compile Include="$(ShaderSrc)**/*.cs"
-             Exclude="$(ShaderSrc)bin/**;$(ShaderSrc)obj/**;$(ShaderSrc)CodeGen/Spirv/SpirvGenerator.cs;$(ShaderSrc)Instructions/InstEmitFloatArithmetic.cs" />
-    <Compile Include="$(PatchedDir)CodeGen/Spirv/SpirvGenerator.cs" />
-    <Compile Include="$(PatchedDir)Instructions/InstEmitFloatArithmetic.cs" />
+             Exclude="$(ShaderSrc)bin/**;$(ShaderSrc)obj/**;@(ShaderPatch->'$(ShaderSrc)%(File)')" />
+    <Compile Include="@(ShaderPatch->'$(PatchedDir)%(File)')" />
     <EmbeddedResource Include="$(ShaderSrc)CodeGen/Glsl/HelperFunctions/*.glsl"
                       LogicalName="Ryujinx.Graphics.Shader.CodeGen.Glsl.HelperFunctions.%(Filename)%(Extension)" />
   </ItemGroup>

@@ -9,6 +9,7 @@
 #include <set>
 
 #include "nvn.h"
+#include "nvn_vk.h"
 #include "nvn_ultrawide.h"
 #include "platform.h"
 
@@ -345,6 +346,7 @@ void TextureInitialize(CPU& c) {  // NVNboolean (NVNtexture*, const NVNtextureBu
         publish_locked(guest, std::move(fresh));
     }
     c.x[0] = 1;
+    note_texture_init();
 }
 
 // Pool registrations by texture: {pool, id} slots that named it (a slot re-registered since is skipped when read).
@@ -419,6 +421,7 @@ void TextureFinalize(CPU& c) {
     auto guard = reinit_guard();
     uint64_t guest = c.x[0];
     if (trace_textures()) log("nvn: texture %llx finalized", (unsigned long long)guest);
+    note_texture_finalize();
     static const bool old = texture_race_old();
     {
         std::lock_guard lk(objects_lock());

@@ -365,6 +365,29 @@ void CallCommands(CPU& c) {
 
 }  // namespace
 
+// Estimate of the host memory held by live command lists and their bookkeeping (g_handles, g_regions,
+// g_handle_order, g_dropped, g_aged_lists are all in the anonymous namespace above and reachable here).
+void command_memory_log() {
+    std::lock_guard lk(g_handles_lock);
+    uint64_t lists = 0, cmd_cap = 0, cmd_used = 0, blobs = 0;
+    for (auto& [h, e] : g_handles) {
+        if (!e.list) continue;
+        lists++;
+        cmd_cap += e.list->cmds.capacity() * sizeof(Cmd);
+        cmd_used += e.list->cmds.size() * sizeof(Cmd);
+        for (const auto& b : e.list->blobs) blobs += b.size();
+    }
+    uint64_t dropped_bytes = g_dropped.capacity() * sizeof(Dropped);
+    uint64_t aged_bytes = g_aged_lists.size() * sizeof(Dropped);
+    uint64_t regions_bytes = g_regions.size() * 48ull;  // map node: key + value + overhead
+    uint64_t order_bytes = g_handle_order.size() * sizeof(std::pair<uint64_t, uint64_t>);
+    log("nvn/vk: commands: %llu live lists, cmds capacity %.1f MB / used %.1f MB, blobs %.1f MB, "
+        "dropped ring %.1f MB (capacity), aged %.1f MB, regions %.1f MB, handle order %.1f MB",
+        (unsigned long long)lists, double(cmd_cap) / 1e6, double(cmd_used) / 1e6, double(blobs) / 1e6,
+        double(dropped_bytes) / 1e6, double(aged_bytes) / 1e6, double(regions_bytes) / 1e6,
+        double(order_bytes) / 1e6);
+}
+
 void record(uint64_t guest, Cmd cmd, const void* blob, size_t size) {
     auto* cb = get<CommandBuffer>(guest);
     if (!cb) {

@@ -21,8 +21,7 @@ using namespace nx::vk;
 
 namespace {
 
-constexpr uint64_t kAlign = 256;          // the largest buffer offset alignment Vulkan allows (all descriptor kinds)
-constexpr uint64_t kTail = 0x10000 + 16;  // zeros after a range: storage bindings are padded to 64 KB (nvn_draw.cpp)
+constexpr uint64_t kAlign = 256;  // the largest buffer offset alignment Vulkan allows (all descriptor kinds)
 
 struct Region {
     uint64_t size = 0;  // guest bytes from the key
@@ -46,9 +45,11 @@ std::vector<It> overlapping(const uint8_t* p, uint64_t size) {
     return v;
 }
 
-// `bytes` of upload memory whose byte `anchor` is kAlign aligned (so it can start a binding).
+// `bytes` of host-visible memory whose byte `anchor` is kAlign aligned (so it can start a binding). These copies live
+// until the submit retires (persistent_alloc), not in the upload ring: a ring flush between parts of a submit must
+// not overwrite compute results or copies later parts read.
 Upload alloc_anchored(uint64_t bytes, uint64_t anchor) {
-    Upload u = upload_alloc(bytes + kAlign, kAlign);
+    Upload u = persistent_alloc(bytes + kAlign, kAlign);
     uint64_t shift = (kAlign - anchor % kAlign) % kAlign;
     u.offset += shift, u.ptr += shift;
     return u;
@@ -131,7 +132,9 @@ Upload written_bind(VkCommandBuffer cb, const uint8_t* p, uint64_t size, uint64_
     uint64_t n = uint64_t(hi - lo), off = uint64_t(p - lo);
     Region r;
     r.size = n;
-    r.cap = std::max(n + kTail, off + padded);
+    // zeros after a range: storage bindings are padded to 64 KB where the GPU does not bound-check, 16 bytes where
+    // robustBufferAccess handles reads/writes outside the descriptor.
+    r.cap = std::max(n + buffer_pad_min(0x10000), off + padded);
     r.up = alloc_anchored(r.cap, off);
     std::memcpy(r.up.ptr, lo, n);
     std::memset(r.up.ptr + n, 0, r.cap - n);

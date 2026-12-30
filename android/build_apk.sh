@@ -43,13 +43,24 @@ if [ "$skip_native" = 0 ] && [ ! -f "$build/build.ninja" ]; then
     cmake -S "$root" -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Release \
         -DCMAKE_TOOLCHAIN_FILE="$ndk/build/cmake/android.toolchain.cmake" \
         -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-29 -DANDROID_STL=c++_static -DNX_GAME="$game"
+    # Shield TV (foster_e) : enable Shield-specific code
+    # (fixed alias region base at 0xebad7000, file-backed sparse MAP_SHARED,
+    # decommit MADV_DONTNEED + mprotect + fallocate PUNCH_HOLE).
+    # On other Android devices, NX_TARGET_SHIELD is not defined and the
+    # portable code (find_free_gap, NX_ALIAS_SPARSE_PATH) is used.
+    if [ "$game" = "wonderrecomp" ]; then
+        # Re-run cmake with NX_TARGET_SHIELD=1 for Shield builds
+        cmake -S "$root" -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_TOOLCHAIN_FILE="$ndk/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-29 -DANDROID_STL=c++_static -DNX_GAME="$game" -DNX_TARGET_SHIELD=1
+    fi
 fi
 if [ "$skip_native" = 0 ]; then cmake --build "$build" --target "$game"; fi
 
 rm -rf "$out"
 mkdir -p "$out/lib/arm64-v8a"
 if [ "$skip_native" = 0 ]; then
-    "$ndk/toolchains/llvm/prebuilt/$host/bin/llvm-strip" --strip-unneeded -o "$out/lib/arm64-v8a/lib$game.so" "$build/lib$game.so"
+    "$ndk/toolchains/llvm/prebuilt/$host/bin/llvm-strip" --strip-unneeded --strip-debug -o "$out/lib/arm64-v8a/lib$game.so" "$build/lib$game.so"
 fi
 
 if [ "$launcher" = 1 ]; then

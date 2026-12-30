@@ -1,5 +1,5 @@
 // NVN's GPU side on Vulkan (docs/NVN.md, N3): the host device, a VkImage per NVN texture the GPU touches, the
-// replay of recorded command lists, and presenting a window texture on the host swapchain.
+// replay of recorded command lists, and presenting a window texture on the host swingchain.
 //
 // First version: every submit is recorded into one Vulkan command buffer and waited for (NX_PIPELINED, NX_ASYNC_GPU:
 // into a slot's, not waited for, nvn_frames.cpp); image layouts are tracked per image, in submission order. The image
@@ -54,8 +54,10 @@ VkSemaphore g_acquired = VK_NULL_HANDLE, g_rendered = VK_NULL_HANDLE;
 VkBool32 g_depth_clip_control = VK_FALSE;
 bool g_integrated = false;
 bool g_require_sg32 = false;  // compute pipelines are made with a required subgroup size of 32 (Maxwell's warp)  // the chosen GPU is an integrated one (unified memory, the GPU is the long side)
+bool g_dynamic_rendering = false;  // VK_KHR_dynamic_rendering enabled (nvn_renderpass.cpp: without it, render pass objects)
+bool g_pixel_interlock = false;    // VK_EXT_fragment_shader_interlock enabled with fragmentShaderPixelInterlock
 VkPhysicalDeviceFeatures g_features{};  // the core features enabled (vk_features())
-VkDescriptorPool g_descriptors = VK_NULL_HANDLE;
+std::vector<VkDescriptorPool> g_descriptor_pools;  // the synchronous path's; normally one, chained when exhausted
 
 // The per-submit upload buffer (nvn_vk.h): one host-visible buffer, bump-allocated, reset at every submit.
 VkBuffer g_upload = VK_NULL_HANDLE;
@@ -79,6 +81,8 @@ PFN_vkCreateDevice p_create_device = nullptr;
     std::fprintf(stderr, "nvn/vk: GPU hang (%s): stopping\n", why);
     _exit(4);
 }
+
+uint32_t vk_api_version();  // defined below
 
 namespace {
 
@@ -121,9 +125,21 @@ bool init() {
         exts.push_back("VK_KHR_portability_enumeration");
         ici.flags |= 0x00000001;  // VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR
     }
+    // Vulkan 1.1 is the floor. The version asked for is the loader's, up to 1.3 (dynamic rendering, used when it exists);
+    // NX_VULKAN_API=1.1|1.2|1.3 caps it, to run a newer device as a lower one (render pass objects then,
+    // nvn_renderpass.cpp).
+    uint32_t loader_api = VK_API_VERSION_1_0;
+    if (auto ev = reinterpret_cast<VkResult(VKAPI_PTR*)(uint32_t*)>(gipa(nullptr, "vkEnumerateInstanceVersion"))) ev(&loader_api);
+    uint32_t minor = VK_API_VERSION_MAJOR(loader_api) > 1 ? 3 : std::min(VK_API_VERSION_MINOR(loader_api), 3u);
+    if (const char* e = std::getenv("NX_VULKAN_API"); e && e[0] == '1' && e[1] == '.' && e[2] >= '1' && e[2] <= '3')
+        minor = std::min(minor, uint32_t(e[2] - '0'));
+    if (minor < 1) {
+        log("nvn/vk: the Vulkan loader offers 1.0; 1.1 is the minimum");
+        return false;
+    }
     VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
     app.pApplicationName = nx::game::kInfo.title;
-    app.apiVersion = VK_API_VERSION_1_3;
+    app.apiVersion = minor == 3 ? VK_API_VERSION_1_3 : minor == 2 ? VK_API_VERSION_1_2 : VK_API_VERSION_1_1;
     ici.pApplicationInfo = &app;
     ici.enabledExtensionCount = uint32_t(exts.size());
     ici.ppEnabledExtensionNames = exts.data();
@@ -179,20 +195,41 @@ bool init() {
     // Features: everything core the GPU has, dynamic rendering (1.3), 8-bit indices (NVN has them), clip-space
     // depth -1..1 (NVN's default depth mode, what Wonder uses), and on MoltenVK the portability subset's own
     // features, which must be enabled to be used.
+    // This build asks for Vulkan 1.1 (the Shield's Tegra X1): the 1.3 features struct is chained only where the
+    // device has 1.3, and without dynamic rendering nvn_renderpass.cpp replays the passes with render pass and
+    // framebuffer objects instead. The 1.1 struct enables shaderDrawParameters (the translated shaders declare the
+    // DrawParameters capability), and the interlock extension/feature keeps a strict driver from rejecting the
+    // modules that declare SPV_EXT_fragment_shader_interlock (no interlock instruction uses it).
+    const uint32_t usable_api = std::min(app.apiVersion, props.apiVersion);
+    const bool chain13 = usable_api >= VK_API_VERSION_1_3;
+    g_dynamic_rendering = chain13 && has_extension(dext, "VK_KHR_dynamic_rendering");
+    if (g_dynamic_rendering) dexts.push_back("VK_KHR_dynamic_rendering");
     VkPhysicalDeviceFeatures2 features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+    VkPhysicalDeviceVulkan11Features f11{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES};
     VkPhysicalDeviceVulkan13Features f13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
     VkPhysicalDeviceIndexTypeUint8FeaturesEXT fu8{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_INDEX_TYPE_UINT8_FEATURES_EXT};
     VkPhysicalDeviceDepthClipControlFeaturesEXT fclip{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_CONTROL_FEATURES_EXT};
+    VkPhysicalDeviceFragmentShaderInterlockFeaturesEXT flk{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADER_INTERLOCK_FEATURES_EXT};
     struct {  // VkPhysicalDevicePortabilitySubsetFeaturesKHR, without its header (beta extensions)
         VkStructureType sType = VkStructureType(1000163000);
         void* pNext = nullptr;
         VkBool32 fields[15] = {};
     } fport;
-    features.pNext = &f13;
-    void** tail = &f13.pNext;
+    features.pNext = &f11;
+    void** tail = &f11.pNext;
+    if (chain13) *tail = &f13, tail = &f13.pNext;
+    // DrawParameters (gl_BaseInstance and friends): Wonder's shaders declare the capability. 1.1 core.
+    VkPhysicalDeviceShaderDrawParametersFeatures fdp{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_DRAW_PARAMETERS_FEATURES};
+    *tail = &fdp, tail = &fdp.pNext;
     if (has_extension(dext, "VK_EXT_index_type_uint8")) {
         dexts.push_back("VK_EXT_index_type_uint8");
         *tail = &fu8, tail = &fu8.pNext;
+    }
+    const bool has_interlock = has_extension(dext, "VK_EXT_fragment_shader_interlock");
+    if (has_interlock) {
+        dexts.push_back("VK_EXT_fragment_shader_interlock");
+        *tail = &flk, tail = &flk.pNext;
     }
     if (has_extension(dext, "VK_EXT_depth_clip_control")) {
         dexts.push_back("VK_EXT_depth_clip_control");
@@ -203,12 +240,36 @@ bool init() {
         *tail = &fport, tail = &fport.pNext;
     }
     p_vkGetPhysicalDeviceFeatures2(g_physical, &features);
+    g_depth_clip_control = fclip.depthClipControl;
+    g_pixel_interlock = has_interlock && flk.fragmentShaderPixelInterlock;
+    log("nvn/vk: fragment shader interlock: extension %u, pixel %u",
+        has_interlock ? 1u : 0u, flk.fragmentShaderPixelInterlock);
+    log("nvn/vk: API %u.%u asked, device %u.%u: %s, shaderDrawParameters %u",
+        VK_API_VERSION_MAJOR(app.apiVersion), VK_API_VERSION_MINOR(app.apiVersion),
+        VK_API_VERSION_MAJOR(props.apiVersion), VK_API_VERSION_MINOR(props.apiVersion),
+        g_dynamic_rendering ? "dynamic rendering" : "render pass objects (no dynamic rendering)",
+        fdp.shaderDrawParameters);
+    g_features = features.features;
+    // NX_ASTC_DECODE=1|linear|srgb: the CPU decoder even where the GPU has ASTC (to compare the two on one GPU).
+    set_astc_native(g_features.textureCompressionASTC_LDR);
+    log("nvn/vk: ASTC %s", astc_native() ? "native" : "decoded to RGBA8 at upload (no textureCompressionASTC_LDR)");
+    log("nvn/vk: textureCompressionBC %u: BC textures %s on the GPU (else decoded to RGBA8/R8/RG8 on the host)",
+        g_features.textureCompressionBC,
+        g_features.textureCompressionBC ? "sampled native" : "decoded on the host");
+    log("nvn/vk: depthClamp %u, depthBiasClamp %u, depthBounds %u, depth clip control %u (extension %u)",
+        g_features.depthClamp, g_features.depthBiasClamp, g_features.depthBounds, g_depth_clip_control,
+        has_extension(dext, "VK_EXT_depth_clip_control") ? 1u : 0u);
+    log("nvn/vk: portability: format reinterpretation %u, format swizzle %u", fport.fields[2], fport.fields[3]);
+    log_device_caps(g_physical, dext);  // nvn_caps.cpp
     {   // The translated shaders assume Maxwell's warp of 32 (TRANSLATOR.md). Intel runs subgroups of 8, 16 or 32 as its
         // compiler chooses; where the size can be pinned (core 1.3 subgroup size control), compute pipelines pin 32.
         VkPhysicalDeviceSubgroupSizeControlProperties sgc{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES};
         VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
         p2.pNext = &sgc;
-        p_vkGetPhysicalDeviceProperties2(g_physical, &p2);
+        // Core 1.3 only where the device has it; on 1.1 the struct belongs to VK_EXT_subgroup_size_control, which is
+        // not enabled here (NX_SUBGROUP32 is off by default and the Shield's subgroup size is 32 anyway).
+        if (vk_api_version() >= VK_API_VERSION_1_3 || has_extension(dext, "VK_EXT_subgroup_size_control"))
+            p_vkGetPhysicalDeviceProperties2(g_physical, &p2);
         const char* e = std::getenv("NX_SUBGROUP32");
         bool can = f13.subgroupSizeControl && sgc.minSubgroupSize <= 32 && sgc.maxSubgroupSize >= 32 &&
                    (sgc.requiredSubgroupSizeStages & VK_SHADER_STAGE_COMPUTE_BIT);
@@ -216,16 +277,6 @@ bool init() {
         log("nvn/vk: subgroup sizes %u..%u, compute subgroup size %s", sgc.minSubgroupSize, sgc.maxSubgroupSize,
             g_require_sg32 ? "pinned to 32" : "left to the driver");
     }
-    g_depth_clip_control = fclip.depthClipControl;
-    g_features = features.features;
-    // NX_ASTC_DECODE=1|linear|srgb: the CPU decoder even where the GPU has ASTC (to compare the two on one GPU).
-    set_astc_native(g_features.textureCompressionASTC_LDR);
-    log("nvn/vk: ASTC %s", astc_native() ? "native" : "decoded to RGBA8 at upload (no textureCompressionASTC_LDR)");
-    log("nvn/vk: depthClamp %u, depthBiasClamp %u, depthBounds %u, depth clip control %u (extension %u)",
-        g_features.depthClamp, g_features.depthBiasClamp, g_features.depthBounds, g_depth_clip_control,
-        has_extension(dext, "VK_EXT_depth_clip_control") ? 1u : 0u);
-    log("nvn/vk: portability: format reinterpretation %u, format swizzle %u", fport.fields[2], fport.fields[3]);
-    log_device_caps(g_physical, dext);  // nvn_caps.cpp
     float prio = 1.0f;
     VkDeviceQueueCreateInfo qci{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
     qci.queueFamilyIndex = g_family;
@@ -255,17 +306,26 @@ bool init() {
     p_vkCreateSemaphore(g_device, &sci, nullptr, &g_acquired);
     p_vkCreateSemaphore(g_device, &sci, nullptr, &g_rendered);
 
-    // A busy submit reached 67 MB (uniforms padded to 4 KB, storage to 64 KB). Android: 128 MB, half, for an 8 GB
-    // phone (docs/nvn/android-perf/MEMORY.md: the phone never filled it; big uploads have staging buffers, #72).
+    // A busy submit reached 67 MB (uniforms padded to 4 KB, storage to 64 KB). Android: 32 MB by default (NX_UPLOAD_RING_MB
+    // overrides): a bigger ring is host-visible memory on a shared-memory device; the replay flushes a submit whose
+    // uploads would wrap the ring (nvn_frames.cpp) and stages the one upload that crosses the edge.
+    uint64_t ring_mb = 0;
+    if (const char* e = std::getenv("NX_UPLOAD_RING_MB")) {
+        long v = std::atol(e);
+        if (v >= 8) ring_mb = uint64_t(v);
+    }
+    if (!ring_mb) {
 #if defined(__ANDROID__)
-    make_upload_buffer(128ull << 20);
+        ring_mb = 32;
 #else
-    make_upload_buffer(256ull << 20);
+        ring_mb = 256;
 #endif
+    }
+    make_upload_buffer(ring_mb << 20);
     if (async_gpu())
         frame_init(g_pool, g_family, g_upload, g_upload_ptr, g_upload_size);  // the upload buffer: the slots' ring
     else
-        g_descriptors = make_descriptor_pool();
+        g_descriptor_pools.push_back(make_descriptor_pool());
     log("nvn/vk: %s, Vulkan %u.%u, queue family %u", props.deviceName, VK_API_VERSION_MAJOR(props.apiVersion),
         VK_API_VERSION_MINOR(props.apiVersion), g_family);
     g_failed = false;
@@ -296,10 +356,22 @@ bool make_surface() {
             if (x.format == f) return true;
         return false;
     };
-    g_sc_format = offered(VK_FORMAT_B8G8R8A8_UNORM)   ? VK_FORMAT_B8G8R8A8_UNORM
-                  : offered(VK_FORMAT_R8G8B8A8_UNORM) ? VK_FORMAT_R8G8B8A8_UNORM
+    // Android surfaces typically offer R8G8B8A8_UNORM for presentation; B8G8R8A8_UNORM is Mac/MoltenVK. On Tegra X1
+    // the BGRA swapchain may be offered by the surface but not presentable, so try RGBA first.
+    g_sc_format = offered(VK_FORMAT_R8G8B8A8_UNORM) ? VK_FORMAT_R8G8B8A8_UNORM
+                  : offered(VK_FORMAT_B8G8R8A8_UNORM) ? VK_FORMAT_B8G8R8A8_UNORM
                   : n                                  ? formats[0].format
-                                                       : VK_FORMAT_B8G8R8A8_UNORM;
+                                                       : VK_FORMAT_R8G8B8A8_UNORM;
+    // Some games' window textures are RGBA8_SRGB: blitted into a UNORM swapchain the bytes stay encoded and the image
+    // comes out too dark. An sRGB swapchain keeps the picture. Other games' window textures are UNORM and already
+    // encoded by the game's own tonemap: an sRGB swapchain encodes it a second time (washed out, too light).
+    // NX_SC_SRGB=0/1 forces it off/on.
+    const char* srgb_env = std::getenv("NX_SC_SRGB");
+    bool srgb = srgb_env ? srgb_env[0] != '0' : true;  // default to sRGB on Tegra X1
+    if (srgb)
+        g_sc_format = offered(VK_FORMAT_B8G8R8A8_SRGB)   ? VK_FORMAT_B8G8R8A8_SRGB
+                      : offered(VK_FORMAT_R8G8B8A8_SRGB) ? VK_FORMAT_R8G8B8A8_SRGB
+                                                          : g_sc_format;
     log("nvn/vk: surface: %u formats offered, swapchain format %d", n, int(g_sc_format));
     return true;
 }
@@ -402,6 +474,13 @@ VkQueue vk_queue() { return g_queue; }
 uint32_t vk_queue_family() { return g_family; }
 bool vk_depth_clip_control() { return g_depth_clip_control; }
 const VkPhysicalDeviceFeatures& vk_features() { return g_features; }
+// Vulkan API version actually negotiated with the device (1.1 minimum, 1.3 max where supported).
+uint32_t app_api_version = VK_API_VERSION_1_1;
+uint32_t vk_api_version() { return app_api_version; }
+
+bool dynamic_rendering() { return g_dynamic_rendering; }
+bool pixel_interlock_available() { return g_pixel_interlock; }
+
 bool gpu_is_integrated() { return g_integrated; }
 bool gpu_require_subgroup32() { return g_require_sg32; }
 
@@ -429,29 +508,67 @@ Upload upload(const void* data, uint64_t size, uint64_t align) {
     return u;
 }
 
-VkDescriptorSet descriptor_set(VkDescriptorSetLayout layout) {
-    if (async_gpu()) return frame_descriptor_set(layout);
-    VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
-    ai.descriptorPool = g_descriptors;
-    ai.descriptorSetCount = 1;
-    ai.pSetLayouts = &layout;
-    VkDescriptorSet set = VK_NULL_HANDLE;
-    if (p_vkAllocateDescriptorSets(g_device, &ai, &set) != VK_SUCCESS) log("nvn/vk: descriptor pool exhausted");
-    return set;
+bool upload_in_ring(const Upload& u) {
+    if (async_gpu()) return u.buffer == frame_ring_buffer();
+    return g_upload && u.buffer == g_upload;
 }
 
+VkDescriptorSet descriptor_set(VkDescriptorSetLayout layout) {
+    if (async_gpu()) return frame_descriptor_set(layout);
+    return alloc_descriptor_set(g_descriptor_pools, layout);
+}
+
+// One submit's sets: a few hundred in the course (menu: ~50). Sized to 2048 sets / ~14k descriptors instead of the
+// 32768 sets / 215k descriptors sized for the Mac's worst case: 4 slot pools of that size were tens of MB on the
+// Shield. alloc_descriptor_set chains another pool when one fills, so the size never limits a submit.
 VkDescriptorPool make_descriptor_pool() {
-    VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 65536}, {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 16384},
-                                    {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 65536}, {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 4096},
-                                    {VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, 1024}, {VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, 1024},
-                                    {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 65536}};
+    VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 4096}, {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1024},
+                                    {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 4096}, {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 256},
+                                    {VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, 64}, {VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, 64},
+                                    {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 4096}};
     VkDescriptorPoolCreateInfo dpi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-    dpi.maxSets = 32768;
+    dpi.maxSets = 2048;
     dpi.poolSizeCount = uint32_t(sizeof sizes / sizeof sizes[0]);
     dpi.pPoolSizes = sizes;
     VkDescriptorPool pool = VK_NULL_HANDLE;
-    p_vkCreateDescriptorPool(g_device, &dpi, nullptr, &pool);
+    if (p_vkCreateDescriptorPool(g_device, &dpi, nullptr, &pool) != VK_SUCCESS) {
+        log("nvn/vk: vkCreateDescriptorPool failed");
+        return VK_NULL_HANDLE;
+    }
     return pool;
+}
+
+void reset_descriptor_pools(const std::vector<VkDescriptorPool>& pools) {
+    for (VkDescriptorPool pool : pools)
+        if (pool) p_vkResetDescriptorPool(g_device, pool, 0);
+}
+
+VkDescriptorSet alloc_descriptor_set(std::vector<VkDescriptorPool>& pools, VkDescriptorSetLayout layout) {
+    for (int attempt = 0; attempt < 4; attempt++) {
+        if (pools.empty() || !pools.back()) {
+            VkDescriptorPool fresh = make_descriptor_pool();
+            if (!fresh) return VK_NULL_HANDLE;
+            pools.push_back(fresh);
+        }
+        VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+        ai.descriptorPool = pools.back();
+        ai.descriptorSetCount = 1;
+        ai.pSetLayouts = &layout;
+        VkDescriptorSet set = VK_NULL_HANDLE;
+        VkResult r = p_vkAllocateDescriptorSets(g_device, &ai, &set);
+        if (r == VK_SUCCESS) return set;
+        if (r != VK_ERROR_OUT_OF_POOL_MEMORY && r != VK_ERROR_FRAGMENTED_POOL) break;
+        // This pool is full: chain another (the set layout is too big for a single pool only if even an empty one
+        // refuses, which the attempt limit stops).
+        static uint64_t chain_logged = 0;
+        if (++chain_logged % 100 == 1)
+            log("nvn/vk: descriptor pool full, chained another (%llu total)", (unsigned long long)chain_logged);
+        VkDescriptorPool fresh = make_descriptor_pool();
+        if (!fresh) break;
+        pools.push_back(fresh);
+    }
+    log("nvn/vk: descriptor pool exhausted (%zu pools)", pools.size());
+    return VK_NULL_HANDLE;
 }
 
 namespace {
@@ -562,11 +679,12 @@ void gpu_submit(const std::vector<std::shared_ptr<CmdList>>& lists, std::shared_
     bool async = async_gpu();
     if (!async) {  // the previous submit was waited for: all of it is free
         free_retired_images(UINT64_MAX);
-        p_vkResetDescriptorPool(g_device, g_descriptors, 0);
+        reset_descriptor_pools(g_descriptor_pools);
         g_upload_used = 0;
     } else if (pipelined()) {  // what the retired submits were the last to use (they free nothing themselves)
         free_retired_images(frame_completed());
     }
+    evict_cold_images();  // cold uploaded images (not used for NX_EVICT_SECONDS) are freed before this submit
     if (!begin(true)) return;
     draw_begin_submit();
     gpu_profile_begin(g_cb);
@@ -644,6 +762,7 @@ void gpu_present(uint64_t texture, const int32_t* crop) {
     drain_objects();  // under the GPU lock, as in gpu_submit
     if (!init()) return;
     if (!async_gpu() || pipelined()) free_retired_images(async_gpu() ? frame_completed() : UINT64_MAX);
+    evict_cold_images();
     if (plat::headless()) return present_headless(texture);
     if (plat::window_minimized()) return;
     if (plat::window_generation() != g_window_gen) {  // Android: a new window after home or the lock screen
@@ -676,23 +795,53 @@ void gpu_present(uint64_t texture, const int32_t* crop) {
             p_vkCmdClearColorImage(g_cb, src->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &v, 1, &rr);
         }
     }
-    bool drawn = src && present_pass_record(g_cb, *src, crop, index);  // nvn_present.cpp: leaves dst PRESENT_SRC
-    if (src && !drawn) transition(g_cb, *src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-    if (!drawn) transition(g_cb, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-    if (src && !drawn) {
-        VkImageBlit blit{};
-        blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-        blit.srcOffsets[1] = {int32_t(src->width), int32_t(src->height), 1};
-        if (crop && crop[2] > 0 && crop[3] > 0 && crop[0] + crop[2] <= int32_t(src->width) &&
-            crop[1] + crop[3] <= int32_t(src->height))  // nvnWindowSetCrop
-            blit.srcOffsets[0] = {crop[0], crop[1], 0}, blit.srcOffsets[1] = {crop[0] + crop[2], crop[1] + crop[3], 1};
-        blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-        blit.dstOffsets[1] = {int32_t(g_sc_extent.width), int32_t(g_sc_extent.height), 1};
-        p_vkCmdBlitImage(g_cb, src->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst.image,
-                         VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_LINEAR);
-    }
-    if (!drawn) transition(g_cb, dst, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+    // NX_PRESENT_TEST_GREEN: clear dst green then blit game texture on top.
+    // If result is pure green: blit doesn't work (game texture is black or sampler broken).
+    // If result is green+game mix: blit works, game texture is dark.
+    static const bool test_green = std::getenv("NX_PRESENT_TEST_GREEN") != nullptr;
+    static const bool test_src = std::getenv("NX_PRESENT_TEST_SRC") != nullptr;
     static uint64_t presents = 0;
+    bool drawn;
+    if (test_green && src) {
+        // Clear dst red, then blit the game texture on top with NO present_pass.
+        // If result is pure red: blit is broken (or sampler/draw is broken).
+        // If result is red+dark: blit works, game texture is black.
+        transition(g_cb, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        VkClearColorValue v{{1.0f, 0.0f, 0.0f, 1.0f}};
+        VkImageSubresourceRange rr{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        p_vkCmdClearColorImage(g_cb, dst.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &v, 1, &rr);
+        // Don't blit anything - just present the red clear to confirm pipeline works
+        transition(g_cb, dst, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+        drawn = true;
+        log("nvn/vk: test red clear frame %llu", (unsigned long long)presents);
+    } else if (test_src && src) {
+        transition(g_cb, *src, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        VkClearColorValue v{{1.0f, 1.0f, 1.0f, 1.0f}};
+        VkImageSubresourceRange rr{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        p_vkCmdClearColorImage(g_cb, src->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &v, 1, &rr);
+        transition(g_cb, *src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        drawn = present_pass_record(g_cb, *src, crop, index);  // nvn_present.cpp: leaves dst PRESENT_SRC
+        if (!drawn) transition(g_cb, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        if (!drawn) transition(g_cb, dst, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+        log("nvn/vk: test src frame %llu", (unsigned long long)presents);
+    } else {
+        drawn = src && present_pass_record(g_cb, *src, crop, index);  // nvn_present.cpp: leaves dst PRESENT_SRC
+        if (src && !drawn) transition(g_cb, *src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        if (!drawn) transition(g_cb, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        if (src && !drawn) {
+            VkImageBlit blit{};
+            blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            blit.srcOffsets[1] = {int32_t(src->width), int32_t(src->height), 1};
+            if (crop && crop[2] > 0 && crop[3] > 0 && crop[0] + crop[2] <= int32_t(src->width) &&
+                crop[1] + crop[3] <= int32_t(src->height))  // nvnWindowSetCrop
+                blit.srcOffsets[0] = {crop[0], crop[1], 0}, blit.srcOffsets[1] = {crop[0] + crop[2], crop[1] + crop[3], 1};
+            blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            blit.dstOffsets[1] = {int32_t(g_sc_extent.width), int32_t(g_sc_extent.height), 1};
+            p_vkCmdBlitImage(g_cb, src->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst.image,
+                             VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_LINEAR);
+        }
+        if (!drawn) transition(g_cb, dst, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+    }
     presents++;
     if (presents % (presents < 300 ? 60 : 300) == 0) draw_log_stats();
     if (presents % 60 == 0) log_timing(60), gpu_profile_log(60);

@@ -8,6 +8,7 @@
 
 #include <nx/game.h>
 #include <nx/runtime.h>
+#include <nx/vamm_ffi.h>
 
 #include "kernel.h"
 #include "platform.h"
@@ -141,6 +142,7 @@ void boot() {
     if (const char* t = std::getenv("NX_TRACE")) g_trace = *t == '1';
     if (plat::setting("trace") == "1") g_trace = true;
     memory_init();
+    nx_vamm_init();
     kernel_init();
     const ModuleInfo* mods[] = {&nx_module_main, &nx_module_sdk};
     load_modules(mods, 2, plat::data_root() + "/analysis");

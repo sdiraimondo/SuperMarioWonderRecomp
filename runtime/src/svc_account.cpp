@@ -105,6 +105,15 @@ void account(Service& s) {
 ServiceRegistrar r_acc_u0("acc:u0", [] { auto s = std::make_shared<Service>("acc:u0"); account(*s); return s; });
 ServiceRegistrar r_acc_u1("acc:u1", [] { auto s = std::make_shared<Service>("acc:u1"); account(*s); return s; });
 
+// The game's save/user screen can ask for the system's user-creator applet (PSEL). There is no applet process
+// here; without this the SDK waits forever on its start event (freeze). Return a failure Result instead: the
+// caller treats non-zero as "not done" and goes back to its menu.
+void ShowUserCreator(CPU& c) {
+    log("account: ShowUserCreator unsupported (no user-creator applet), returning error");
+    c.x[0] = 0xE83;
+}
+NX_HLE("_ZN2nn7account15ShowUserCreatorEv", ShowUserCreator);
+
 }  // namespace
 
 }  // namespace nx

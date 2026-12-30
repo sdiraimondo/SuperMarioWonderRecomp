@@ -67,49 +67,47 @@ VkShaderStageFlags stage_bit(ShaderStage s) {
 
 // `kinds`: per vertex input location, 0 float or the integer kind of its attribute format (vertex_int_kind).
 // `unwritten`: fragment input locations the vertex stage does not write (default_unwritten_inputs).
-VkShaderModule module_of(const ShaderInfo* s, const uint8_t* kinds = nullptr, uint32_t unwritten = 0) {
-    static std::map<std::tuple<const ShaderInfo*, std::string, uint32_t>, VkShaderModule> cache;
+// A fresh module each time (destroyed by the caller once its pipeline is made): the cache kept every patched
+// SPIR-V module and its key alive for the life of the process.
+VkShaderModule make_module(const ShaderInfo* s, const uint8_t* kinds = nullptr, uint32_t unwritten = 0) {
+    VkShaderModule m = VK_NULL_HANDLE;
     // The integer-vertex-input patch (skinned models' bone indices; without it Metal refuses every character's
     // pipeline, DEBUG.md #25/#26). NX_INT_ATTRIBS=0 turns it off.
     static const char* int_env = std::getenv("NX_INT_ATTRIBS");
     static const bool off = int_env && int_env[0] == '0';
-    std::string k = kinds && !off ? std::string(reinterpret_cast<const char*>(kinds), 16) : std::string(16, '\0');
-    auto& m = cache[{s, k, unwritten}];
-    if (!m) {
-        bool is_patched = false;
-        const uint8_t* int_kinds = k != std::string(16, '\0') ? reinterpret_cast<const uint8_t*>(k.data()) : nullptr;
-        std::vector<uint32_t> code = patched_spirv(s, int_kinds, unwritten, &is_patched);
-        if (s->stage == ShaderStage::Vertex && uw_on()) {  // NX_ULTRAWIDE: gl_Position.x * spec constant 0
-            std::vector<uint32_t> scaled;
-            if (patch_x_scale(code, scaled)) code.swap(scaled);
-            else log("nvn/vk: shader %s: ultrawide x scale not patched", s->hash.c_str());
-        }
-        if (s->stage == ShaderStage::Vertex) clip_z_module(s, code);  // NX_CLIP_Z_PATCH (nvn_spirv_clip.cpp)
-        if (const char* opt = std::getenv("NX_SPIRV_OPT"); opt || std::getenv("NX_SPIRV_TOOL")) {  // diagnostic: each module through `spirv-opt <flags>` (NX_SPIRV_OPT) or `<tool> in out` (NX_SPIRV_TOOL) first
-            static int n = 0;
-            std::string in = "/tmp/nx_spv_" + std::to_string(getpid()) + "_" + std::to_string(n++) + ".spv", out = in + ".out";
-            if (FILE* f = std::fopen(in.c_str(), "wb")) {
-                std::fwrite(code.data(), 4, code.size(), f);
-                std::fclose(f);
-                std::string cmd = std::getenv("NX_SPIRV_TOOL") ? std::string(std::getenv("NX_SPIRV_TOOL")) + " " + in + " " + out + " " + s->hash
-                                                                : std::string("spirv-opt ") + opt + " " + in + " -o " + out + " 2>/dev/null";
-                if (std::system(cmd.c_str()) == 0)
-                    if (FILE* g = std::fopen(out.c_str(), "rb")) {
-                        std::vector<uint32_t> o(1 << 20);
-                        size_t words = std::fread(o.data(), 4, o.size(), g);
-                        std::fclose(g);
-                        if (words > 5) o.resize(words), code.swap(o);
-                    }
-                std::remove(in.c_str()), std::remove(out.c_str());
-            }
-        }
-        VkShaderModuleCreateInfo ci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
-        ci.codeSize = code.size() * 4;
-        ci.pCode = code.data();
-        if (p_vkCreateShaderModule(vk_device(), &ci, nullptr, &m) != VK_SUCCESS) log("nvn/vk: shader %s rejected", s->hash.c_str());
-        static int logged = 0;
-        if (is_patched && logged++ < 20) log("nvn/vk: shader %s: integer vertex inputs", s->hash.c_str());
+    bool is_patched = false;
+    const uint8_t* int_kinds = kinds && !off ? kinds : nullptr;
+    std::vector<uint32_t> code = patched_spirv(s, int_kinds, unwritten, &is_patched);
+    if (s->stage == ShaderStage::Vertex && uw_on()) {  // NX_ULTRAWIDE: gl_Position.x * spec constant 0
+        std::vector<uint32_t> scaled;
+        if (patch_x_scale(code, scaled)) code.swap(scaled);
+        else log("nvn/vk: shader %s: ultrawide x scale not patched", s->hash.c_str());
     }
+    if (s->stage == ShaderStage::Vertex) clip_z_module(s, code);  // NX_CLIP_Z_PATCH (nvn_spirv_clip.cpp)
+    if (const char* opt = std::getenv("NX_SPIRV_OPT"); opt || std::getenv("NX_SPIRV_TOOL")) {  // diagnostic: each module through `spirv-opt <flags>` (NX_SPIRV_OPT) or `<tool> in out` (NX_SPIRV_TOOL) first
+        static int n = 0;
+        std::string in = "/tmp/nx_spv_" + std::to_string(getpid()) + "_" + std::to_string(n++) + ".spv", out = in + ".out";
+        if (FILE* f = std::fopen(in.c_str(), "wb")) {
+            std::fwrite(code.data(), 4, code.size(), f);
+            std::fclose(f);
+            std::string cmd = std::getenv("NX_SPIRV_TOOL") ? std::string(std::getenv("NX_SPIRV_TOOL")) + " " + in + " " + out + " " + s->hash
+                                                            : std::string("spirv-opt ") + opt + " " + in + " -o " + out + " 2>/dev/null";
+            if (std::system(cmd.c_str()) == 0)
+                if (FILE* g = std::fopen(out.c_str(), "rb")) {
+                    std::vector<uint32_t> o(1 << 20);
+                    size_t words = std::fread(o.data(), 4, o.size(), g);
+                    std::fclose(g);
+                    if (words > 5) o.resize(words), code.swap(o);
+                }
+            std::remove(in.c_str()), std::remove(out.c_str());
+        }
+    }
+    VkShaderModuleCreateInfo ci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+    ci.codeSize = code.size() * 4;
+    ci.pCode = code.data();
+    if (p_vkCreateShaderModule(vk_device(), &ci, nullptr, &m) != VK_SUCCESS) log("nvn/vk: shader %s rejected", s->hash.c_str());
+    static int logged = 0;
+    if (is_patched && logged++ < 20) log("nvn/vk: shader %s: integer vertex inputs", s->hash.c_str());
     return m;
 }
 
@@ -314,7 +312,7 @@ VkPipeline graphics_pipeline(const PipelineKey& key, const ProgramLayout& layout
         auto& st = stages[nstages++];
         st.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
         st.stage = VkShaderStageFlagBits(stage_bit(s->stage));
-        st.module = module_of(s, s == key.vs ? int_kinds : nullptr, s == key.fs ? unwritten : 0);
+        st.module = make_module(s, s == key.vs ? int_kinds : nullptr, s == key.fs ? unwritten : 0);
         st.pName = "main";
         if (s == key.vs && key.uw_x > 0) {  // NX_ULTRAWIDE: constant 0 of the patched vertex module
             static VkSpecializationMapEntry entry{0, 0, sizeof(float)};
@@ -477,6 +475,8 @@ VkPipeline graphics_pipeline(const PipelineKey& key, const ProgramLayout& layout
         log("nvn/vk: pipeline for %s + %s failed", key.vs ? key.vs->hash.c_str() : "-", key.fs ? key.fs->hash.c_str() : "-");
     else if (g_trace)
         log("nvn/vk: pipeline %zu: %s + %s", cache.size() + 1, key.vs ? key.vs->hash.c_str() : "-", key.fs ? key.fs->hash.c_str() : "-");
+    for (uint32_t i = 0; i < nstages; i++)
+        if (stages[i].module) p_vkDestroyShaderModule(vk_device(), stages[i].module, nullptr);
     return (last = &*cache.emplace(k, p).first)->second;
 }
 
@@ -647,7 +647,7 @@ VkPipeline compute_pipeline(const ShaderInfo* cs, const ProgramLayout& layout) {
         VkComputePipelineCreateInfo ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
         ci.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
         ci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
-        ci.stage.module = module_of(cs);
+        ci.stage.module = make_module(cs);
         ci.stage.pName = "main";
         VkPipelineShaderStageRequiredSubgroupSizeCreateInfo sg{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO};
         sg.requiredSubgroupSize = 32;
@@ -657,6 +657,7 @@ VkPipeline compute_pipeline(const ShaderInfo* cs, const ProgramLayout& layout) {
             log("nvn/vk: compute pipeline for %s failed", cs->hash.c_str());
             p = VK_NULL_HANDLE;
         }
+        if (ci.stage.module) p_vkDestroyShaderModule(vk_device(), ci.stage.module, nullptr);
     }
     return p;
 }

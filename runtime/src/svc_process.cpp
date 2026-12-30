@@ -19,7 +19,7 @@ uint64_t get_info(uint32_t type, uint32_t handle, uint64_t sub, uint32_t& rc) {
     switch (type) {
         case 0: return 0xF;                         // AllowedCpuIdBitmask
         case 1: return 0xFFFFFFFFFFFFFFFFull >> 0;  // AllowedThreadPriorityMask
-        case 2: return kAliasBase;
+        case 2: return g_alias_base;  // moved by memory_init() where the device has something mapped at kAliasBase
         case 3: return kAliasSize;
         case 4: return kHeapBase;
         case 5: return kHeapMax;

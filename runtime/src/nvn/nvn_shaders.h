@@ -207,7 +207,9 @@ void support_buffer_set_viewport(SupportBuffer& sb, float width, float height, b
 struct ShaderInfo {
     std::string hash;
     ShaderStage stage = ShaderStage::Unknown;  // from the SPIR-V execution model
-    std::vector<uint32_t> spirv;
+#ifdef NX_SHADERS_STANDALONE
+    std::vector<uint32_t> spirv;  // the tests keep the words; the runtime reloads the .spv on demand (shader_words)
+#endif
     ShaderReflection refl;
     ShaderControl control;
     // c[1]: the constant data at code block + control.const_offset. Copied because the game may reuse the pool; it
@@ -227,6 +229,10 @@ struct ShaderInfo {
 bool make_shader_info(const uint8_t* code, const uint8_t* control, std::vector<uint32_t> spirv,
                       const std::string* resources, ShaderInfo& out, std::string* error = nullptr);
 
+// The SPIR-V words of a cached shader. The runtime does not keep them (Wonder: 12,751 modules, ~390 MB of SPIR-V):
+// non-standalone reads <data root>/spirv/<hash>.spv again when a module is created or a mask has to be computed.
+std::vector<uint32_t> shader_words(const ShaderInfo* s);
+
 const char* stage_name(ShaderStage s);
 const char* source_name(NvnSource s);
 
@@ -237,6 +243,10 @@ const char* source_name(NvnSource s);
 // per hash). Hashing costs a pass over the block: call it when the program is set, not per draw.
 const ShaderInfo* shader_for(uint64_t code_host, uint64_t control);
 const ShaderInfo* shader_by_hash(const std::string& hash);  // one already loaded, or null
+size_t shader_cache_count();  // entries in the cache (for the memory log)
+// Estimate of the host memory held by the shader cache (ShaderInfo, reflection, constants, strings, results.tsv),
+// logged from the frame log under the cache lock (nvn_shaders.cpp).
+void shader_cache_log();
 #endif
 
 }  // namespace nx::nvn
